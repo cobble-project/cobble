@@ -116,7 +116,7 @@ impl SkiplistMemtable {
         let capacity = buffer.len();
         assert!(
             capacity > NODE_HEADER_SIZE,
-            "capacity must be greater than 12"
+            "capacity must be greater than 32"
         );
         Self {
             buffer,
