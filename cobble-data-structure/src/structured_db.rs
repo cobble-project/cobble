@@ -1987,6 +1987,29 @@ impl StructuredDb {
             .delete_with_options(bucket, key, column, options.as_cobble())
     }
 
+    /// Deletes the selected column for each key with the database's default options.
+    pub fn delete_column_batch<'a, I>(&self, bucket: u16, column: u16, keys: I) -> Result<()>
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+    {
+        self.delete_column_batch_with_options(bucket, column, keys, &self.default_write_options)
+    }
+
+    /// Deletes a single column for each key without encoding or materializing column values.
+    pub fn delete_column_batch_with_options<'a, I>(
+        &self,
+        bucket: u16,
+        column: u16,
+        keys: I,
+        options: &StructuredWriteOptions,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+    {
+        self.db
+            .delete_column_batch_with_options(bucket, column, keys, options.as_cobble())
+    }
+
     pub fn new_write_batch(&self) -> StructuredWriteBatch {
         StructuredWriteBatch::new(Arc::clone(&self.structured_schema), self.db.now_seconds())
     }

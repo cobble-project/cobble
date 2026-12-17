@@ -2,12 +2,14 @@ package io.cobble.structured;
 
 import io.cobble.Config;
 import io.cobble.DbCoordinator;
+import io.cobble.DirectDeleteBatch;
 import io.cobble.GlobalSnapshot;
 import io.cobble.MetricSample;
 import io.cobble.RescaleOptions;
 import io.cobble.ShardSnapshot;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -539,6 +541,42 @@ class StructuredDbTest {
             assertArrayEquals("first".getBytes(StandardCharsets.UTF_8), list[0]);
             assertArrayEquals("second".getBytes(StandardCharsets.UTF_8), list[1]);
             assertArrayEquals("third".getBytes(StandardCharsets.UTF_8), list[2]);
+        }
+    }
+
+    @Test
+    void directDeletesPreserveOtherColumns(@TempDir Path dir) {
+        Config config = new Config().addVolume(dir.toString()).numColumns(1).totalBuckets(1);
+        try (Db db = Db.open(config);
+                WriteOptions options = WriteOptions.withColumnFamily("metrics")) {
+            db.updateSchema()
+                    .addBytesColumn("metrics", 0)
+                    .addListColumn("metrics", 1, ListConfig.defaults())
+                    .commit();
+            DirectDeleteBatch batch = new DirectDeleteBatch(16);
+            for (int i = 0; i < 130; i++) {
+                byte[] key = {(byte) i};
+                db.put(0, key, 0, key);
+                db.putWithOptions(0, key, 0, ColumnValue.ofBytes(key), options);
+                db.mergeWithOptions(0, key, 1, ColumnValue.ofList(new byte[][] {key}), options);
+                if (i == 0) {
+                    db.deleteDirectWithOptions(
+                            0, ByteBuffer.allocateDirect(1).put(key), 1, 1, options);
+                } else {
+                    batch.delete(key);
+                }
+            }
+            db.deleteDirectBatchWithOptions(0, 1, batch, options);
+            for (int i = 0; i < 130; i++) {
+                byte[] key = {(byte) i};
+                Row row = db.get(0, key, "metrics");
+                assertNull(row.getColumnValue(1));
+                assertArrayEquals(key, row.getBytes(0));
+                assertArrayEquals(key, db.get(0, key).getBytes(0));
+            }
+            db.deleteDirectBatchWithOptions(0, 0, batch, null);
+            assertNull(db.get(0, new byte[] {1}));
+            assertArrayEquals(new byte[] {0}, db.get(0, new byte[] {0}).getBytes(0));
         }
     }
 

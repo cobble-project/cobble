@@ -1049,6 +1049,55 @@ public final class Db extends NativeObject {
         delete(nativeHandle, bucket, key, column);
     }
 
+    /**
+     * Deletes one column using the direct buffer prefix {@code [0, keyLength)}. The key is borrowed
+     * only for this call; its position and limit are unchanged.
+     */
+    public void deleteDirectWithOptions(
+            int bucket, ByteBuffer keyBuffer, int keyLength, int column, WriteOptions options) {
+        if (keyBuffer == null || !keyBuffer.isDirect()) {
+            throw new IllegalArgumentException("keyBuffer must be a direct ByteBuffer");
+        }
+        if (keyLength < 0 || keyLength > keyBuffer.capacity()) {
+            throw new IllegalArgumentException("keyLength out of range: " + keyLength);
+        }
+        deleteDirectNative(
+                nativeHandle,
+                bucket,
+                column,
+                keyBuffer,
+                DirectIoUtils.directAddress(keyBuffer),
+                keyBuffer.capacity(),
+                keyLength,
+                0,
+                options == null ? 0L : options.nativeHandle);
+    }
+
+    /**
+     * Deletes one column for every key in this batch without clearing the batch. A storage error
+     * may leave a prefix applied; the batch is not a transaction.
+     */
+    public void deleteDirectBatchWithOptions(
+            int bucket, int column, DirectDeleteBatch batch, WriteOptions options) {
+        if (batch == null) {
+            throw new NullPointerException("batch");
+        }
+        if (batch.isEmpty()) {
+            return;
+        }
+        ByteBuffer encoded = batch.encodedBuffer();
+        deleteDirectNative(
+                nativeHandle,
+                bucket,
+                column,
+                encoded,
+                DirectIoUtils.directAddress(encoded),
+                encoded.capacity(),
+                encoded.remaining(),
+                batch.size(),
+                options == null ? 0L : options.nativeHandle);
+    }
+
     /** Delete one column value for a key with explicit write options (native handle mode). */
     public void deleteWithOptions(int bucket, byte[] key, int column, WriteOptions options) {
         long writeOptionsHandle = options == null ? 0L : options.nativeHandle;
@@ -1547,6 +1596,17 @@ public final class Db extends NativeObject {
 
     private static native void deleteWithOptions(
             long nativeHandle, int bucket, byte[] key, int column, long writeOptionsHandle);
+
+    private static native void deleteDirectNative(
+            long nativeHandle,
+            int bucket,
+            int column,
+            ByteBuffer bufferOwner,
+            long bufferAddress,
+            int bufferCapacity,
+            int length,
+            int count,
+            long writeOptionsHandle);
 
     private static native void setTime(long nativeHandle, int nextSeconds);
 

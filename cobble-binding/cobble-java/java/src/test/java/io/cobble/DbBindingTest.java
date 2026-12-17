@@ -28,6 +28,7 @@ import io.cobble.table.ValueCodec;
 
 import com.google.gson.Gson;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -2887,6 +2888,59 @@ class DbBindingTest {
                 }
                 assertEquals(5, rows);
             }
+        }
+    }
+
+    @Test
+    void directDeletesRespectBufferBoundsAndColumnFamily(@TempDir Path dir) {
+        Config config = new Config().addVolume(dir.toString()).numColumns(1).totalBuckets(2);
+        try (Db db = Db.open(config);
+                WriteOptions options = WriteOptions.withColumnFamily("metrics")) {
+            db.updateSchema().addColumn("metrics", 0, null, null).commit();
+            byte[] first = {1};
+            byte[] second = {2};
+            db.put(0, first, 0, first);
+            db.put(0, first, "metrics", 0, first);
+            db.put(1, first, "metrics", 0, first);
+            db.put(0, second, "metrics", 0, second);
+            ByteBuffer key = ByteBuffer.allocateDirect(3).put(first).put(second);
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> db.deleteDirectWithOptions(0, ByteBuffer.wrap(first), 1, 0, options));
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> db.deleteDirectWithOptions(0, key, 4, 0, options));
+            db.deleteDirectWithOptions(0, key, 1, 0, options);
+            assertEquals(2, key.position());
+            assertNull(db.get(0, first, "metrics", 0));
+            assertArrayEquals(first, db.get(0, first, 0));
+            assertArrayEquals(first, db.get(1, first, "metrics", 0));
+
+            DirectDeleteBatch batch = new DirectDeleteBatch(0);
+            assertThrows(
+                    IllegalArgumentException.class, () -> batch.delete(ByteBuffer.wrap(first), 1));
+            assertThrows(IllegalArgumentException.class, () -> batch.delete(key, 4));
+            assertThrows(
+                    NullPointerException.class,
+                    () -> db.deleteDirectBatchWithOptions(0, 0, null, options));
+            db.deleteDirectBatchWithOptions(0, 0, batch, options);
+            assertArrayEquals(second, db.get(0, second, "metrics", 0));
+            key.put(0, second[0]).put(1, first[0]);
+            ((Buffer) key).position(1).limit(2);
+            batch.delete(key, 1);
+            assertEquals(1, key.position());
+            assertEquals(2, key.limit());
+            key.put(0, (byte) 9);
+            batch.delete(first);
+            batch.delete(first);
+            assertEquals(3, batch.size());
+            db.deleteDirectBatchWithOptions(0, 0, batch, options);
+            assertNull(db.get(0, second, "metrics", 0));
+            assertArrayEquals(first, db.get(0, first, 0));
+            batch.clear();
+            batch.delete(first);
+            db.deleteDirectBatchWithOptions(0, 0, batch, null);
+            assertNull(db.get(0, first, 0));
         }
     }
 

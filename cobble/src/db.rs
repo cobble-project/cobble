@@ -845,6 +845,44 @@ impl Db {
     where
         I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
     {
+        self.write_column_batch(bucket, column, entries, ValueType::Put, options)
+    }
+
+    /// Deletes the selected column for each key with the database's default options.
+    pub fn delete_column_batch<'a, I>(&self, bucket: u16, column: u16, keys: I) -> Result<()>
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+    {
+        self.delete_column_batch_with_options(bucket, column, keys, &self.default_write_options)
+    }
+
+    /// Deletes one column for a sequence of borrowed keys. Like a put batch, writes may
+    /// be partially applied on error; other columns of each row are left untouched.
+    pub fn delete_column_batch_with_options<'a, I>(
+        &self,
+        bucket: u16,
+        column: u16,
+        keys: I,
+        options: &WriteOptions,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+    {
+        let entries = keys.into_iter().map(|key| (key, &[][..]));
+        self.write_column_batch(bucket, column, entries, ValueType::Delete, options)
+    }
+
+    fn write_column_batch<'a, I>(
+        &self,
+        bucket: u16,
+        column: u16,
+        entries: I,
+        value_type: ValueType,
+        options: &WriteOptions,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    {
         let _access = self.begin_access()?;
         let schema = self.schema_manager.latest_schema();
         self.ensure_multi_lsm_scopes_for_schema_if_dirty(schema.as_ref())?;
@@ -874,7 +912,7 @@ impl Db {
             .inspect(|_| count.set(count.get() + 1))
             .map(|(key, value)| {
                 let mut columns = vec![None; num_columns];
-                columns[column_idx] = Some(RefColumn::new(ValueType::Put, value));
+                columns[column_idx] = Some(RefColumn::new(value_type, value));
                 (
                     RefKey::new_with_column_family(bucket, column_family_id, key),
                     RefValue::new_with_expired_at(columns, expired_at),
