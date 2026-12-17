@@ -472,6 +472,17 @@ where
                 entries.push((key, encoded_value));
                 continue;
             };
+            // Versions are contiguous, newest first. An older Put behind a Delete must not
+            // spend the row budget: doing so could hide later tombstones from the merge
+            // and resurrect their keys from an older memtable or SST. Keep the full group
+            // for partial-column writes and merges, including the last budgeted key.
+            if entries.last().is_some_and(|(previous, _)| previous == &key) {
+                entries.push((key, encoded_value));
+                continue;
+            }
+            if visible_rows >= max_rows {
+                break;
+            }
             let counts_toward_limit = if let Some(row_filter) = row_filter {
                 row_counts_toward_max_rows(&encoded_value, row_filter)?
             } else {
@@ -487,9 +498,6 @@ where
                 if let Some(shadow_allowance) = shadow_allowance {
                     shadow_allowance.fetch_add(1, Ordering::Relaxed);
                 }
-            }
-            if visible_rows >= max_rows {
-                break;
             }
         }
     }

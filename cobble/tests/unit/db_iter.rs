@@ -282,6 +282,45 @@ fn test_db_iterator_consume_next_row_passes_bytes_key() {
 }
 
 #[test]
+fn limited_scan_does_not_resurrect_deleted_keys_after_overwrite() {
+    for memtable_type in [
+        crate::MemtableType::Skiplist,
+        crate::MemtableType::Hash,
+        crate::MemtableType::Vec,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::open(
+            Config {
+                volumes: VolumeDescriptor::single_volume(format!(
+                    "file://{}",
+                    root.path().display()
+                )),
+                num_columns: 1,
+                total_buckets: 1,
+                memtable_type,
+                ..Config::default()
+            },
+            vec![0..=0],
+        )
+        .unwrap();
+        for key in [b"a", b"b", b"c"] {
+            db.put(0, key, 0, key).unwrap();
+        }
+        db.switch_memtable_type(memtable_type, true).unwrap();
+        db.put(0, b"a", 0, b"new").unwrap();
+        // Seal the overwrite so that its tombstone becomes a separate version.
+        drop(db.scan(0, b"a"..b"z").unwrap());
+        db.delete_column_batch(0, 0, [b"a".as_slice(), b"b".as_slice()])
+            .unwrap();
+        let options = crate::ScanOptions::default().with_max_rows(1);
+        let mut iter = db.scan_with_options(0, b"a"..b"z", &options).unwrap();
+        let (_, key, _) = iter.next_row_with_bucket().unwrap().unwrap();
+        assert_eq!(key.as_ref(), b"c", "{memtable_type:?}");
+        assert!(iter.next_row_with_bucket().unwrap().is_none());
+    }
+}
+
+#[test]
 fn test_owned_row_consumer_preserves_error_and_limit_semantics() {
     let root = tempfile::tempdir().unwrap();
     let db = Db::open(
