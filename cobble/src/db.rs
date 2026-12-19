@@ -848,6 +848,21 @@ impl Db {
         self.write_column_batch(bucket, column, entries, ValueType::Put, options)
     }
 
+    /// Applies borrowed merge operands to one bucket and column in input order.
+    /// Like a put batch, an error can leave an applied prefix.
+    pub fn merge_column_batch_with_options<'a, I>(
+        &self,
+        bucket: u16,
+        column: u16,
+        entries: I,
+        options: &WriteOptions,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    {
+        self.write_column_batch(bucket, column, entries, ValueType::Merge, options)
+    }
+
     /// Deletes the selected column for each key with the database's default options.
     pub fn delete_column_batch<'a, I>(&self, bucket: u16, column: u16, keys: I) -> Result<()>
     where

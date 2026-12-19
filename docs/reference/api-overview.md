@@ -322,7 +322,9 @@ Raw and structured `Db` expose `ImportStorageMode` and `waitForImportAdoption(..
 | `io.cobble.ScanCursor` | Raw scan iterator cursor |
 | `io.cobble.DirectColumns` | Zero-copy raw direct read view |
 | `io.cobble.DirectEncodedRow` | Raw encoded direct row view with InputStream-based column decoder |
-| `io.cobble.DirectScanCursor` / `DirectScanEntry` | Raw direct scan cursor and row view |
+| `io.cobble.DirectScanCursor` / `DirectScanBatch` / `DirectScanEntry` | Raw direct scan cursor and borrowed row views |
+| `io.cobble.DirectWriteBatch` / `DirectDeleteBatch` | Reusable puts, merges and deletes |
+| `io.cobble.StreamingWriteBatch` / `StreamingMultiGet` / `StreamingMultiGetResult` | Streaming byte-column writes and lookups |
 | `io.cobble.ProcessFileSystems` | Process-level custom filesystem registration entrypoint |
 | `io.cobble.ProcessFileSystemRequest` | Java DTO for fallback filesystem resolution context |
 | `io.cobble.CustomFileSystemRegistry` | Java callback interface for resolving custom filesystems |
@@ -337,4 +339,6 @@ Raw and structured `Db` expose `ImportStorageMode` and `waitForImportAdoption(..
 | `io.cobble.structured.ScanCursor` | Structured scan iterator cursor |
 | `io.cobble.structured.DirectRow` | Structured zero-copy direct read view, including direct list-element accessors |
 | `io.cobble.structured.DirectEncodedRow` | Structured encoded direct row view with InputStream-based BYTES/LIST decoders |
-| `io.cobble.structured.DirectScanCursor` / `DirectScanRow` | Structured direct scan cursor and row view |
+| `io.cobble.structured.DirectScanCursor` / `DirectScanBatch` / `DirectScanRow` | Structured direct scan cursor and borrowed row views |
+| `io.cobble.structured.DirectWriteBatch` / `io.cobble.DirectDeleteBatch` | Reusable byte-column puts and merges, and column deletes |
+| `io.cobble.structured.StreamingWriteBatch` / `StreamingMultiGet` / `StreamingMultiGetResult` | Streaming byte-column writes and lookups |

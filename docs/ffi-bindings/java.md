@@ -328,6 +328,28 @@ b.append("b".getBytes());
 sdb.mergeEncodedListDirectWithOptions(0, keyBuf, keyLen, 0, b.buffer(), b.length(), null);
 ```
 
+### 5) Direct batches
+
+Both `Db` and `structured.Db` accept reusable batches for one bucket and column.
+Use the matching package's `DirectWriteBatch` for byte-column puts or merges.
+The method you call determines how the key/value pairs are applied.
+
+```java
+DirectWriteBatch batch = new DirectWriteBatch(4096);
+batch.put(key, keyLen, value, valueLen);
+batch.put(otherKey, otherKeyLen, otherValue, otherValueLen);
+db.mergeDirectBatchWithOptions(0, 0, batch, null);
+batch.clear();
+```
+
+Use `putDirectBatchWithOptions` to overwrite, or `deleteDirectBatchWithOptions` with
+`io.cobble.DirectDeleteBatch` to delete. Batches preserve input order but are not
+transactions. An error can leave earlier entries applied; do not blindly retry merges.
+
+For serializers, `streamingWriteBatch` and `streamingMergeBatch` expose a
+`DataOutputStream`. Write a key, call `finishKey()`, write its value, then call
+`finishElement()`. Entries may span buffers. Closing flushes completed entries.
+
 ## Read APIs
 
 ### 1) `byte[]` style (simple)
@@ -365,6 +387,11 @@ try (io.cobble.structured.DirectEncodedRow row =
     List<MyType> list = row.decodeListColumn(0, in -> decodeMyType(in));
 }
 ```
+
+For batched lookups of one bytes column, use `db.streamingMultiGet(options, bufferSize)`.
+Write each key to `keyOutput()`, call `finishKey(bucket)`, then call `execute()`.
+Results follow request order. `nextValue()` returns a bounded stream or `null`
+for missing data. Close the result before reusing the batch.
 
 ### 4) Scan (local + distributed)
 
@@ -405,6 +432,20 @@ try (io.cobble.structured.DirectScanCursor cursor =
             row != null;
             row = cursor.nextRow()) {
         consume(row.getBucket(), row.getKey(), row.decodeBytesColumn(0, MyCodec::decode));
+    }
+}
+```
+
+Both direct cursors support `nextBatch(maxRows)`. An empty batch ends the scan.
+Consume the returned views before advancing or closing the cursor.
+
+```java
+try (DirectScanCursor cursor = db.scanDirectWithOptions(0, null, 0, null, 0, null)) {
+    for (DirectScanBatch batch = cursor.nextBatch(128); !batch.isEmpty();
+            batch = cursor.nextBatch(128)) {
+        for (DirectScanEntry entry : batch) {
+            consume(entry.getBucket(), entry.getKey(), entry.columnsView().get(0));
+        }
     }
 }
 ```

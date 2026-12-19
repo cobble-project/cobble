@@ -1,4 +1,4 @@
-package io.cobble.structured;
+package io.cobble.internal;
 
 import io.cobble.DirectIoUtils;
 
@@ -9,7 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** Fixed-size direct chunks used by the streaming batch APIs. */
-final class DirectChunkedOutputStream extends OutputStream {
+public final class DirectChunkedOutputStream extends OutputStream {
     static final int MAX_CHUNK_SIZE_BYTES = 64 * 1024;
     private static final int MAX_RETAINED_CHUNKS = 8;
 
@@ -64,7 +64,7 @@ final class DirectChunkedOutputStream extends OutputStream {
         return size;
     }
 
-    long[] addresses() {
+    public long[] addresses() {
         long[] addresses = new long[activeChunkCount()];
         for (int i = 0; i < addresses.length; i++) {
             addresses[i] = DirectIoUtils.directAddress(chunks.get(i));
@@ -72,7 +72,7 @@ final class DirectChunkedOutputStream extends OutputStream {
         return addresses;
     }
 
-    int[] lengths() {
+    public int[] lengths() {
         int[] lengths = new int[activeChunkCount()];
         for (int i = 0; i < lengths.length; i++) {
             lengths[i] = chunks.get(i).position();

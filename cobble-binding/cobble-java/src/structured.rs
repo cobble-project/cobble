@@ -3417,24 +3417,9 @@ pub extern "system" fn Java_io_cobble_structured_Db_shrinkBucket(
 
 // ── structured scan cursor ──────────────────────────────────────────────────
 
-// Match the default Java IO buffer without eagerly allocating for empty or row-only cursors.
-const DIRECT_SCAN_BATCH_INITIAL_CAPACITY: usize = 2 * 1024;
-
-fn initialize_direct_scan_batch(encoded: &mut Vec<u8>, io_capacity: usize) {
-    if encoded.capacity() == 0 {
-        encoded.reserve_exact(io_capacity.min(DIRECT_SCAN_BATCH_INITIAL_CAPACITY));
-    }
-    encoded.extend_from_slice(&0u32.to_be_bytes());
-}
-
-#[cfg(test)]
-#[path = "../tests/unit/structured.rs"]
-mod tests;
-
 pub(crate) struct StructuredScanCursorHandle {
     iter: StructuredScanCursorIter,
     exhausted: bool,
-    batch_buffer: Vec<u8>,
 }
 
 pub(crate) enum StructuredScanCursorIter {
@@ -3447,7 +3432,6 @@ impl StructuredScanCursorHandle {
         Self {
             iter: StructuredScanCursorIter::Db(Box::new(iter)),
             exhausted: false,
-            batch_buffer: Vec::new(),
         }
     }
 
@@ -3455,7 +3439,6 @@ impl StructuredScanCursorHandle {
         Self {
             iter: StructuredScanCursorIter::Split(Box::new(scanner)),
             exhausted: false,
-            batch_buffer: Vec::new(),
         }
     }
 
@@ -3469,8 +3452,9 @@ impl StructuredScanCursorHandle {
             return 0;
         }
         let encoded = match self.consume_next_row_with_bucket(|bucket, key, cols| {
-            write_direct_scan_row_payload(env, io_addr, io_capacity, bucket, key.as_ref(), cols)
-                .map_err(cobble_binding::Error::IoError)
+            structured_frame(bucket, key, cols)?.write(env, io_addr, io_capacity, |dst| {
+                encode_row_payload(cols, dst)
+            })
         }) {
             Ok(row) => row,
             Err(err) => {
@@ -3483,73 +3467,6 @@ impl StructuredScanCursorHandle {
             return 0;
         };
         encoded
-    }
-
-    fn next_batch_direct<'local>(
-        &mut self,
-        env: &mut JNIEnv<'local>,
-        io_addr: *mut u8,
-        io_capacity: usize,
-        max_rows: usize,
-    ) -> jint {
-        if self.exhausted {
-            return 0;
-        }
-        let mut encoded = std::mem::take(&mut self.batch_buffer);
-        encoded.clear();
-        let mut row_count = 0u32;
-        while row_count < max_rows as u32 {
-            let row = self.consume_next_row_with_bucket(|bucket, key, cols| {
-                let row_len = encoded_direct_scan_row_payload_size(bucket, key.as_ref(), cols)
-                    .map_err(cobble_binding::Error::IoError)?;
-                let row_len = u32::try_from(row_len).map_err(|_| {
-                    cobble_binding::Error::IoError(
-                        "structured direct scan row too large".to_string(),
-                    )
-                })?;
-                if row_count == 0 {
-                    initialize_direct_scan_batch(&mut encoded, io_capacity);
-                }
-                encoded.extend_from_slice(&row_len.to_be_bytes());
-                let row_offset = encoded.len();
-                encoded.resize(row_offset + row_len as usize, 0);
-                encode_direct_scan_row_payload_into(
-                    bucket,
-                    key.as_ref(),
-                    cols,
-                    &mut encoded[row_offset..],
-                )
-                .map_err(cobble_binding::Error::IoError)?;
-                Ok(())
-            });
-            match row {
-                Ok(Some(())) => row_count += 1,
-                Ok(None) => {
-                    self.exhausted = true;
-                    break;
-                }
-                Err(err) => {
-                    self.batch_buffer = encoded;
-                    throw_illegal_state(env, err.to_string());
-                    return 0;
-                }
-            }
-        }
-        if row_count == 0 {
-            self.batch_buffer = encoded;
-            return 0;
-        }
-        encoded[0..4].copy_from_slice(&row_count.to_be_bytes());
-        let result =
-            match write_payload_to_io_or_cached_overflow(env, io_addr, io_capacity, &encoded) {
-                Ok(encoded_len) => encoded_len,
-                Err(err) => {
-                    throw_illegal_state(env, err);
-                    0
-                }
-            };
-        self.batch_buffer = encoded;
-        result
     }
 
     fn consume_next_row_with_bucket<T, F>(
@@ -3576,62 +3493,13 @@ impl StructuredScanCursorHandle {
     }
 }
 
-fn encoded_direct_scan_row_payload_size(
-    _bucket: u16,
-    key: &[u8],
-    columns: &[Option<StructuredColumnValue>],
-) -> Result<usize, String> {
-    let row_size = encoded_row_size(columns)?;
-    4usize
-        .checked_add(key.len())
-        .and_then(|v| v.checked_add(4))
-        .and_then(|v| v.checked_add(row_size))
-        .and_then(|v| v.checked_add(4))
-        .ok_or_else(|| "encoded direct scan row size overflow".to_string())
-}
-
-fn encode_direct_scan_row_payload_into(
+fn structured_frame<'a>(
     bucket: u16,
-    key: &[u8],
+    key: &'a [u8],
     columns: &[Option<StructuredColumnValue>],
-    dst: &mut [u8],
-) -> Result<(), String> {
-    let row_size = encoded_row_size(columns)?;
-    let expected_len = encoded_direct_scan_row_payload_size(bucket, key, columns)?;
-    if dst.len() != expected_len {
-        return Err(format!(
-            "structured direct scan row payload size mismatch: expected {}, got {}",
-            expected_len,
-            dst.len()
-        ));
-    }
-    dst[0..4].copy_from_slice(&(key.len() as u32).to_be_bytes());
-    let key_end = 4 + key.len();
-    dst[4..key_end].copy_from_slice(key);
-    dst[key_end..key_end + 4].copy_from_slice(&(row_size as u32).to_be_bytes());
-    let row_end = key_end + 4 + row_size;
-    encode_row_payload(columns, &mut dst[key_end + 4..row_end])?;
-    dst[row_end..row_end + 4].copy_from_slice(&(bucket as u32).to_be_bytes());
-    Ok(())
-}
-
-fn write_direct_scan_row_payload<'local>(
-    env: &mut JNIEnv<'local>,
-    io_addr: *mut u8,
-    io_capacity: usize,
-    bucket: u16,
-    key: &[u8],
-    columns: &[Option<StructuredColumnValue>],
-) -> Result<jint, String> {
-    let payload_len = encoded_direct_scan_row_payload_size(bucket, key, columns)?;
-    if payload_len <= io_capacity {
-        let dst = unsafe { std::slice::from_raw_parts_mut(io_addr, payload_len) };
-        encode_direct_scan_row_payload_into(bucket, key, columns, dst)?;
-        return Ok(payload_len as jint);
-    }
-    let mut encoded = vec![0; payload_len];
-    encode_direct_scan_row_payload_into(bucket, key, columns, &mut encoded)?;
-    write_payload_to_io_or_cached_overflow(env, io_addr, io_capacity, &encoded)
+) -> cobble_binding::Result<crate::scan::ScanFrame<'a>> {
+    let len = encoded_row_size(columns).map_err(cobble_binding::Error::IoError)?;
+    crate::scan::ScanFrame::new(bucket, key, len)
 }
 
 #[unsafe(no_mangle)]
@@ -3723,28 +3591,17 @@ pub extern "system" fn Java_io_cobble_structured_DirectScanCursor_nextBatchDirec
     let Some(cursor) = structured_scan_cursor_from_handle(&mut env, native_handle) else {
         return 0;
     };
-    let io_capacity = match usize::try_from(io_capacity) {
-        Ok(v) => v,
-        Err(_) => {
-            throw_illegal_argument(&mut env, "ioCapacity must be >= 0".to_string());
-            return 0;
-        }
-    };
-    let io_address = match usize::try_from(io_address) {
-        Ok(v) if v != 0 => v as *mut u8,
-        _ => {
-            throw_illegal_argument(&mut env, "ioAddress must be > 0".to_string());
-            return 0;
-        }
-    };
-    let max_rows = match usize::try_from(max_rows) {
-        Ok(v) if v > 0 => v,
-        _ => {
-            throw_illegal_argument(&mut env, "maxRows must be > 0".to_string());
-            return 0;
-        }
-    };
-    cursor.next_batch_direct(&mut env, io_address, io_capacity, max_rows)
+    if cursor.exhausted {
+        return 0;
+    }
+    crate::scan::read_direct_scan_batch(&mut env, io_address, io_capacity, max_rows, |batch| {
+        let row = cursor.consume_next_row_with_bucket(|bucket, key, columns| {
+            let dst = structured_frame(bucket, key, columns)?.in_batch(batch)?;
+            encode_row_payload(columns, dst).map_err(cobble_binding::Error::IoError)
+        })?;
+        cursor.exhausted = row.is_none();
+        Ok(row)
+    })
 }
 
 pub(crate) fn decode_priority_queue_batch_size(

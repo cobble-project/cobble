@@ -290,15 +290,10 @@ impl StaticScanCursorInner {
             return 0;
         }
         let encoded = match self.consume_next_live_row(|bucket, key, columns| {
-            write_direct_scan_entry_payload(
-                env,
-                io_addr,
-                io_capacity,
-                bucket,
-                key.as_ref(),
-                columns,
-            )
-            .map_err(cobble_binding::Error::IoError)
+            raw_frame(bucket, key, columns)?.write(env, io_addr, io_capacity, |dst| {
+                encode_optional_columns_payload_into(columns, dst);
+                Ok(())
+            })
         }) {
             Ok(row) => row,
             Err(err) => {
@@ -334,65 +329,66 @@ impl StaticScanCursorInner {
     }
 }
 
-fn encoded_direct_scan_entry_payload_size<T: AsRef<[u8]>>(
-    _bucket: u16,
-    key: &[u8],
-    columns: &[Option<T>],
-) -> Result<usize, String> {
-    let columns_len = encoded_optional_columns_payload_size(columns)?;
-    4usize
-        .checked_add(key.len())
-        .and_then(|v| v.checked_add(4))
-        .and_then(|v| v.checked_add(columns_len))
-        .and_then(|v| v.checked_add(4))
-        .ok_or_else(|| "encoded direct scan entry size overflow".to_string())
-}
-
-fn encode_direct_scan_entry_payload_into<T: AsRef<[u8]>>(
+/// Raw and structured scans share the same [key length, key, columns length,
+/// columns, bucket] envelope. Only the encoding inside the columns differs.
+pub(crate) struct ScanFrame<'a> {
+    key: &'a [u8],
     bucket: u16,
-    key: &[u8],
-    columns: &[Option<T>],
-    dst: &mut [u8],
-) -> Result<(), String> {
-    let columns_len = encoded_optional_columns_payload_size(columns)?;
-    let expected_len = encoded_direct_scan_entry_payload_size(bucket, key, columns)?;
-    if dst.len() != expected_len {
-        return Err(format!(
-            "direct scan entry payload size mismatch: expected {}, got {}",
-            expected_len,
-            dst.len()
-        ));
-    }
-    dst[0..4].copy_from_slice(&(key.len() as u32).to_be_bytes());
-    let key_end = 4 + key.len();
-    dst[4..key_end].copy_from_slice(key);
-    dst[key_end..key_end + 4].copy_from_slice(&(columns_len as u32).to_be_bytes());
-    let row_end = key_end + 4 + columns_len;
-    encode_optional_columns_payload_into(columns, &mut dst[key_end + 4..row_end])?;
-    dst[row_end..row_end + 4].copy_from_slice(&(bucket as u32).to_be_bytes());
-    Ok(())
+    length: usize,
 }
 
-fn write_direct_scan_entry_payload<'local, T: AsRef<[u8]>>(
-    env: &mut JNIEnv<'local>,
-    io_addr: *mut u8,
-    io_capacity: usize,
-    bucket: u16,
-    key: &[u8],
-    columns: &[Option<T>],
-) -> Result<jint, String> {
-    let payload_len = encoded_direct_scan_entry_payload_size(bucket, key, columns)?;
-    if payload_len <= io_capacity {
-        let dst = unsafe { std::slice::from_raw_parts_mut(io_addr, payload_len) };
-        encode_direct_scan_entry_payload_into(bucket, key, columns, dst)?;
-        return Ok(payload_len as jint);
+impl<'a> ScanFrame<'a> {
+    pub(crate) fn new(bucket: u16, key: &'a [u8], columns_len: usize) -> Result<Self> {
+        let length = key
+            .len()
+            .checked_add(columns_len)
+            .and_then(|n| n.checked_add(12))
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| cobble_binding::Error::IoError("direct scan row too large".into()))?;
+        Ok(Self {
+            key,
+            bucket,
+            length,
+        })
     }
-    let mut encoded = vec![0; payload_len];
-    encode_direct_scan_entry_payload_into(bucket, key, columns, &mut encoded)?;
-    write_payload_to_io_or_cached_overflow(env, io_addr, io_capacity, &encoded)
+
+    fn columns<'b>(&self, dst: &'b mut [u8]) -> &'b mut [u8] {
+        debug_assert_eq!(dst.len(), self.length);
+        let key_end = 4 + self.key.len();
+        let row_end = self.length - 4;
+        let columns_len = row_end - key_end - 4;
+        dst[..4].copy_from_slice(&(self.key.len() as u32).to_be_bytes());
+        dst[4..key_end].copy_from_slice(self.key);
+        dst[key_end..key_end + 4].copy_from_slice(&(columns_len as u32).to_be_bytes());
+        dst[row_end..].copy_from_slice(&(self.bucket as u32).to_be_bytes());
+        &mut dst[key_end + 4..row_end]
+    }
+
+    pub(crate) fn write(
+        &self,
+        env: &mut JNIEnv,
+        address: *mut u8,
+        capacity: usize,
+        encode: impl FnOnce(&mut [u8]) -> Result<(), String>,
+    ) -> Result<jint> {
+        crate::util::encode_to_io_or_cached_overflow(env, address, capacity, self.length, |dst| {
+            encode(self.columns(dst))
+        })
+        .map_err(cobble_binding::Error::IoError)
+    }
+
+    pub(crate) fn in_batch<'b>(&self, batch: &'b mut ScanBatchWriter<'_>) -> Result<&'b mut [u8]> {
+        Ok(self.columns(batch.row(self.length)?))
+    }
 }
 
-pub(crate) fn encoded_optional_columns_payload_size<T: AsRef<[u8]>>(
+fn raw_frame<'a>(bucket: u16, key: &'a [u8], columns: &[Option<Bytes>]) -> Result<ScanFrame<'a>> {
+    let len =
+        encoded_optional_columns_payload_size(columns).map_err(cobble_binding::Error::IoError)?;
+    ScanFrame::new(bucket, key, len)
+}
+
+fn encoded_optional_columns_payload_size<T: AsRef<[u8]>>(
     columns: &[Option<T>],
 ) -> Result<usize, String> {
     let mut total = 4usize;
@@ -410,18 +406,7 @@ pub(crate) fn encoded_optional_columns_payload_size<T: AsRef<[u8]>>(
     Ok(total)
 }
 
-pub(crate) fn encode_optional_columns_payload_into<T: AsRef<[u8]>>(
-    columns: &[Option<T>],
-    dst: &mut [u8],
-) -> Result<(), String> {
-    let expected_len = encoded_optional_columns_payload_size(columns)?;
-    if dst.len() != expected_len {
-        return Err(format!(
-            "direct columns payload size mismatch: expected {}, got {}",
-            expected_len,
-            dst.len()
-        ));
-    }
+fn encode_optional_columns_payload_into(columns: &[Option<Bytes>], dst: &mut [u8]) {
     dst[0..4].copy_from_slice(&(columns.len() as u32).to_be_bytes());
     let mut cursor = 4usize;
     for column in columns {
@@ -441,7 +426,7 @@ pub(crate) fn encode_optional_columns_payload_into<T: AsRef<[u8]>>(
             }
         }
     }
-    Ok(())
+    debug_assert_eq!(cursor, dst.len());
 }
 
 #[unsafe(no_mangle)]
@@ -668,6 +653,137 @@ pub extern "system" fn Java_io_cobble_DirectScanCursor_nextEntryDirectInternal(
         }
     };
     cursor.next_entry_direct(&mut env, io_address, io_capacity)
+}
+
+/// A batch is [count][row length, row]... . Encode directly in Java's reusable
+/// buffer. Only spill when a consumed row no longer fits: it cannot be rewound.
+pub(crate) struct ScanBatchWriter<'a> {
+    output: &'a mut [u8],
+    spill: Vec<u8>,
+    used: usize,
+}
+
+impl<'a> ScanBatchWriter<'a> {
+    fn new(output: &'a mut [u8]) -> Self {
+        Self {
+            output,
+            spill: Vec::new(),
+            used: 4,
+        }
+    }
+
+    pub(crate) fn row(&mut self, length: usize) -> Result<&mut [u8]> {
+        let end = self
+            .used
+            .checked_add(4)
+            .and_then(|n| n.checked_add(length))
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| cobble_binding::Error::IoError("direct scan batch too large".into()))?;
+        let dst = if end <= self.output.len() {
+            &mut self.output[..end]
+        } else {
+            if self.spill.is_empty() {
+                self.spill.reserve(end);
+                if self.used > 4 {
+                    self.spill.extend_from_slice(&self.output[..self.used]);
+                }
+            }
+            self.spill.resize(end, 0);
+            &mut self.spill[..]
+        };
+        let start = self.used + 4;
+        dst[self.used..start].copy_from_slice(&(length as u32).to_be_bytes());
+        self.used = end;
+        Ok(&mut dst[start..])
+    }
+
+    fn finish(&mut self, count: u32) -> &[u8] {
+        let bytes = if self.spill.is_empty() {
+            &mut self.output[..self.used]
+        } else {
+            &mut self.spill[..]
+        };
+        bytes[..4].copy_from_slice(&count.to_be_bytes());
+        bytes
+    }
+}
+
+pub(crate) fn read_direct_scan_batch(
+    env: &mut JNIEnv,
+    address: jlong,
+    capacity: jint,
+    max_rows: jint,
+    mut next: impl FnMut(&mut ScanBatchWriter<'_>) -> Result<Option<()>>,
+) -> jint {
+    if address <= 0 || capacity < 0 || max_rows <= 0 {
+        throw_illegal_argument(env, "invalid direct scan buffer or maxRows".to_string());
+        return 0;
+    }
+    // The JNI owner argument keeps the direct buffer alive through this call.
+    let output = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, capacity as usize) };
+    let mut batch = ScanBatchWriter::new(output);
+    let mut count = 0;
+    while count < max_rows as u32 {
+        match next(&mut batch) {
+            Ok(Some(())) => count += 1,
+            Ok(None) => break,
+            Err(err) => {
+                throw_illegal_state(env, err.to_string());
+                return 0;
+            }
+        }
+    }
+    if count == 0 {
+        return 0;
+    }
+    let payload = batch.finish(count);
+    if payload.len() <= capacity as usize {
+        return payload.len() as jint;
+    }
+    match write_payload_to_io_or_cached_overflow(
+        env,
+        address as *mut u8,
+        capacity as usize,
+        payload,
+    ) {
+        Ok(length) => length,
+        Err(error) => {
+            throw_illegal_state(env, error);
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/scan_batch.rs"]
+mod batch_tests;
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_cobble_DirectScanCursor_nextBatchDirectInternal(
+    mut env: JNIEnv,
+    _class: JClass,
+    native_handle: jlong,
+    _io_owner: JObject,
+    io_address: jlong,
+    io_capacity: jint,
+    max_rows: jint,
+) -> jint {
+    let Some(cursor) = scan_cursor_from_handle_or_throw(&mut env, native_handle) else {
+        return 0;
+    };
+    let cursor = &mut cursor.inner;
+    if cursor.exhausted {
+        return 0;
+    }
+    read_direct_scan_batch(&mut env, io_address, io_capacity, max_rows, |batch| {
+        let row = cursor.consume_next_live_row(|bucket, key, columns| {
+            let dst = raw_frame(bucket, key, columns)?.in_batch(batch)?;
+            encode_optional_columns_payload_into(columns, dst);
+            Ok(())
+        })?;
+        cursor.exhausted = row.is_none();
+        Ok(row)
+    })
 }
 
 #[unsafe(no_mangle)]

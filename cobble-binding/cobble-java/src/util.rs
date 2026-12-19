@@ -477,21 +477,32 @@ pub(crate) fn write_payload_to_io_or_cached_overflow<'local>(
     io_capacity: usize,
     payload: &[u8],
 ) -> Result<jint, String> {
-    if payload.len() > i32::MAX as usize {
-        return Err("encoded payload too large".to_string());
-    }
-    let encoded_len = payload.len() as jint;
-    if payload.len() <= io_capacity {
-        let out = unsafe { std::slice::from_raw_parts_mut(io_addr, payload.len()) };
+    encode_to_io_or_cached_overflow(env, io_addr, io_capacity, payload.len(), |out| {
         out.copy_from_slice(payload);
+        Ok(())
+    })
+}
+
+pub(crate) fn encode_to_io_or_cached_overflow(
+    env: &mut JNIEnv,
+    io_addr: *mut u8,
+    io_capacity: usize,
+    length: usize,
+    encode: impl FnOnce(&mut [u8]) -> Result<(), String>,
+) -> Result<jint, String> {
+    let encoded_len =
+        jint::try_from(length).map_err(|_| "encoded payload too large".to_string())?;
+    if length <= io_capacity {
+        let out = unsafe { std::slice::from_raw_parts_mut(io_addr, length) };
+        encode(out)?;
         return Ok(encoded_len);
     }
     let overflow = get_or_grow_overflow_direct_buffer(env, encoded_len)?;
     let overflow_addr = env
         .get_direct_buffer_address(&overflow)
         .map_err(|err| format!("failed to access overflow direct buffer: {err}"))?;
-    let out = unsafe { std::slice::from_raw_parts_mut(overflow_addr, payload.len()) };
-    out.copy_from_slice(payload);
+    let out = unsafe { std::slice::from_raw_parts_mut(overflow_addr, length) };
+    encode(out)?;
     Ok(-encoded_len)
 }
 

@@ -3,6 +3,9 @@ package io.cobble;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.AbstractList;
+import java.util.List;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** Shared helpers for direct-memory Cobble Java APIs. */
@@ -26,6 +29,11 @@ public final class DirectIoUtils {
             throw new IllegalStateException("missing overflow direct buffer from JNI");
         }
         return overflowBuffer;
+    }
+
+    /** Resolves an encoded result whose overflow buffer is transferred to the caller. */
+    public static ByteBuffer resolveOwnedOverflowBuffer(ByteBuffer ioBuffer, int encodedLength) {
+        return resolveEncodedBuffer(ioBuffer, encodedLength, Db::takeOwnedOverflowNative);
     }
 
     public static void copyKey(ByteBuffer target, byte[] key) {
@@ -109,6 +117,45 @@ public final class DirectIoUtils {
         ((Buffer) view).position(offset);
         ((Buffer) view).limit(offset + length);
         return view.slice();
+    }
+
+    /** Validates a length-prefixed scan batch once and decodes borrowed rows on demand. */
+    public static <T> List<T> decodeScanBatch(
+            ByteBuffer encoded, int length, Function<ByteBuffer, T> decodeRow) {
+        String payload = "direct scan batch";
+        ensureRemaining(encoded.capacity(), 0, length, payload);
+        long address = directAddress(encoded);
+        int count = readLength(address, length, 0, "row count", payload);
+        if (count > (length - Integer.BYTES) / Integer.BYTES) {
+            throw new IllegalStateException("malformed direct scan batch");
+        }
+        // Each row starts one length prefix after the previous row's end.
+        int[] ends = new int[count + 1];
+        ends[0] = Integer.BYTES;
+        for (int i = 0; i < count; i++) {
+            int size = readLength(address, length, ends[i], "row length", payload);
+            int start = ends[i] + Integer.BYTES;
+            ensureRemaining(length, start, size, payload);
+            ends[i + 1] = start + size;
+        }
+        if (ends[count] != length) {
+            throw new IllegalStateException("malformed direct scan batch");
+        }
+        return new AbstractList<T>() {
+            @Override
+            public T get(int index) {
+                if (index < 0 || index >= count) {
+                    throw new IndexOutOfBoundsException("row index: " + index);
+                }
+                int start = ends[index] + Integer.BYTES;
+                return decodeRow.apply(slice(encoded, start, ends[index + 1] - start, payload));
+            }
+
+            @Override
+            public int size() {
+                return count;
+            }
+        };
     }
 
     public static ByteBuffer[] decodeDirectColumnsCopy(long address, int encodedLength) {

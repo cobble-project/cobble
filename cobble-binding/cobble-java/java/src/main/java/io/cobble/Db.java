@@ -1,5 +1,9 @@
 package io.cobble;
 
+import io.cobble.internal.DirectChunkedOutputStream;
+import io.cobble.internal.StreamingLookupBuffer;
+import io.cobble.internal.StreamingWriteBuffer;
+
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.util.List;
@@ -425,6 +429,110 @@ public final class Db extends NativeObject {
                 writeOptionsHandle);
     }
 
+    /** Writes all byte-column pairs in one native call. The reusable batch is not cleared. */
+    public void putDirectBatchWithOptions(
+            int bucket, int column, DirectWriteBatch batch, WriteOptions options) {
+        writeDirectBatch(false, bucket, column, batch, options);
+    }
+
+    /**
+     * Merges byte-column operands in insertion order, including duplicate keys. Failures can leave
+     * a prefix applied; the batch is not a transaction.
+     */
+    public void mergeDirectBatchWithOptions(
+            int bucket, int column, DirectWriteBatch batch, WriteOptions options) {
+        writeDirectBatch(true, bucket, column, batch, options);
+    }
+
+    private void writeDirectBatch(
+            boolean merge, int bucket, int column, DirectWriteBatch batch, WriteOptions options) {
+        if (batch.isEmpty()) {
+            return;
+        }
+        ByteBuffer encoded = batch.encodedBuffer();
+        long address = DirectIoUtils.directAddress(encoded);
+        long optionsHandle = options == null ? 0L : options.getNativeHandle();
+        if (merge) {
+            mergeBytesDirectBatchWithOptions(
+                    nativeHandle,
+                    bucket,
+                    column,
+                    encoded,
+                    address,
+                    encoded.capacity(),
+                    encoded.position(),
+                    batch.size(),
+                    optionsHandle);
+        } else {
+            putBytesDirectBatchWithOptions(
+                    nativeHandle,
+                    bucket,
+                    column,
+                    encoded,
+                    address,
+                    encoded.capacity(),
+                    encoded.position(),
+                    batch.size(),
+                    optionsHandle);
+        }
+    }
+
+    /** Streams byte-column puts, flushing completed entries at the configured size threshold. */
+    public StreamingWriteBatch streamingWriteBatch(
+            int bucket, int column, WriteOptions options, int bufferSizeBytes) {
+        return new StreamingWriteBatch(
+                bufferSizeBytes,
+                entries -> writeStreamingBatch(false, bucket, column, options, entries));
+    }
+
+    /**
+     * Streams byte-column merges in insertion order, with the same boundaries as
+     * streamingWriteBatch.
+     */
+    public StreamingWriteBatch streamingMergeBatch(
+            int bucket, int column, WriteOptions options, int bufferSizeBytes) {
+        return new StreamingWriteBatch(
+                bufferSizeBytes,
+                entries -> writeStreamingBatch(true, bucket, column, options, entries));
+    }
+
+    private void writeStreamingBatch(
+            boolean merge,
+            int bucket,
+            int column,
+            WriteOptions options,
+            StreamingWriteBuffer.Entries entries) {
+        DirectChunkedOutputStream chunks = entries.chunks();
+        long[] addresses = chunks.addresses();
+        int[] lengths = chunks.lengths();
+        long optionsHandle = options == null ? 0L : options.getNativeHandle();
+        if (merge) {
+            mergeBytesDirectChunksWithOptions(
+                    nativeHandle,
+                    bucket,
+                    column,
+                    chunks,
+                    addresses,
+                    lengths,
+                    entries.keyLengths(),
+                    entries.valueLengths(),
+                    entries.entryCount(),
+                    optionsHandle);
+        } else {
+            putBytesDirectChunksWithOptions(
+                    nativeHandle,
+                    bucket,
+                    column,
+                    chunks,
+                    addresses,
+                    lengths,
+                    entries.keyLengths(),
+                    entries.valueLengths(),
+                    entries.entryCount(),
+                    optionsHandle);
+        }
+    }
+
     /** Merge one column value for a key. */
     public void merge(int bucket, byte[] key, int column, byte[] value) {
         merge(nativeHandle, bucket, key, column, value);
@@ -740,6 +848,28 @@ public final class Db extends NativeObject {
                 DirectIoUtils.directAddress(ioBuffer),
                 ioBuffer.capacity(),
                 readOptionsHandle);
+    }
+
+    /** Streams lookup keys and returns one projected bytes column in request order. */
+    public StreamingMultiGet streamingMultiGet(ReadOptions options, int bufferSizeBytes) {
+        return new StreamingMultiGet(bufferSizeBytes, keys -> readStreamingKeys(options, keys));
+    }
+
+    private int readStreamingKeys(ReadOptions options, StreamingLookupBuffer.Keys keys) {
+        DirectChunkedOutputStream chunks = keys.chunks();
+        ByteBuffer result = keys.resultBuffer();
+        return multiGetBytesDirectChunksNative(
+                nativeHandle,
+                chunks,
+                chunks.addresses(),
+                chunks.lengths(),
+                keys.buckets(),
+                keys.keyLengths(),
+                keys.keyCount(),
+                result,
+                DirectIoUtils.directAddress(result),
+                result.capacity(),
+                options == null ? 0L : options.getNativeHandle());
     }
 
     /**
@@ -1487,6 +1617,65 @@ public final class Db extends NativeObject {
     private static native long resumeFromSnapshotHandleFromJsonWithRecoveryMode(
             String configJson, long snapshotId, String dbId, int recoveryMode);
 
+    private static native void putBytesDirectBatchWithOptions(
+            long nativeHandle,
+            int bucket,
+            int column,
+            ByteBuffer encodedOwner,
+            long encodedAddress,
+            int encodedCapacity,
+            int encodedLength,
+            int entryCount,
+            long writeOptionsHandle);
+
+    private static native void putBytesDirectChunksWithOptions(
+            long nativeHandle,
+            int bucket,
+            int column,
+            Object chunksOwner,
+            long[] chunkAddresses,
+            int[] chunkLengths,
+            int[] keyLengths,
+            int[] valueLengths,
+            int entryCount,
+            long writeOptionsHandle);
+
+    private static native void mergeBytesDirectBatchWithOptions(
+            long nativeHandle,
+            int bucket,
+            int column,
+            ByteBuffer encodedOwner,
+            long encodedAddress,
+            int encodedCapacity,
+            int encodedLength,
+            int entryCount,
+            long writeOptionsHandle);
+
+    private static native void mergeBytesDirectChunksWithOptions(
+            long nativeHandle,
+            int bucket,
+            int column,
+            Object chunksOwner,
+            long[] chunkAddresses,
+            int[] chunkLengths,
+            int[] keyLengths,
+            int[] valueLengths,
+            int entryCount,
+            long writeOptionsHandle);
+
+    private static native int multiGetBytesDirectChunksNative(
+            long nativeHandle,
+            Object chunksOwner,
+            long[] chunkAddresses,
+            int[] chunkLengths,
+            int[] buckets,
+            int[] keyLengths,
+            int keyCount,
+            ByteBuffer resultOwner,
+            long resultAddress,
+            int resultCapacity,
+            long readOptionsHandle);
+
     private static native void put(
             long nativeHandle, int bucket, byte[] key, int column, byte[] value);
 
@@ -1561,7 +1750,7 @@ public final class Db extends NativeObject {
 
     static native ByteBuffer getLastDirectOverflowBuffer();
 
-    private static native ByteBuffer takeOwnedOverflowNative();
+    static native ByteBuffer takeOwnedOverflowNative();
 
     private static byte[] singleColumnOrNull(byte[][] columns) {
         if (columns == null) {

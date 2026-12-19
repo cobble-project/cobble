@@ -2708,6 +2708,73 @@ fn test_db_get_batches_contiguous_merge_operands() {
 }
 
 #[test]
+#[serial(file)]
+fn test_db_merge_column_batch_preserves_duplicate_order_and_wal_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let config = Config {
+        num_columns: 2,
+        memtable_capacity: Size::from_const(128),
+        memtable_buffer_count: 3,
+        snapshot_on_flush: false,
+        wal_enabled: true,
+        wal_flush_interval_ms: 1,
+        volumes: vec![VolumeDescriptor::new(
+            format!("file://{}", root.path().display()),
+            vec![
+                VolumeUsageKind::Meta,
+                VolumeUsageKind::PrimaryDataPriorityHigh,
+                VolumeUsageKind::Wal,
+            ],
+        )],
+        ..Config::default()
+    };
+    let builder = || DbBuilder::new(config.clone()).db_id("merge-column-batch");
+    let db = builder().bucket_ranges(vec![0..=0]).open().unwrap();
+    db.put(0, b"key", 0, b"keep").unwrap();
+    db.put(0, b"key", 1, b"base").unwrap();
+    db.create_snapshot_and_wait("before batch").unwrap();
+
+    let options = WriteOptions::default();
+    const OVERSIZED_OPERAND: &[u8] = &[b'x'; 256];
+    let entries: [(&[u8], &[u8]); 4] = [
+        (b"key", b"-first"),
+        (b"other", b"only"),
+        (b"key", OVERSIZED_OPERAND),
+        (b"key", b"-last"),
+    ];
+    assert!(
+        db.merge_column_batch_with_options(0, 2, entries, &options)
+            .is_err()
+    );
+    let (completed, result) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let applied = db.merge_column_batch_with_options(0, 1, entries, &options);
+        let _ = completed.send((db, applied));
+    });
+    let (db, applied) = result
+        .recv_timeout(Duration::from_secs(10))
+        .expect("batch did not release the previous memtable during retry");
+    writer.join().unwrap();
+    applied.unwrap();
+
+    let expected = [b"base-first".as_slice(), OVERSIZED_OPERAND, b"-last"].concat();
+    let assert_rows = |db: &Db| {
+        let row = db.get(0, b"key").unwrap().unwrap();
+        assert_eq!(row[0].as_deref(), Some(b"keep".as_slice()));
+        assert_eq!(row[1].as_deref(), Some(expected.as_slice()));
+        let other = db.get(0, b"other").unwrap().unwrap();
+        assert_eq!(other[0], None);
+        assert_eq!(other[1].as_deref(), Some(b"only".as_slice()));
+    };
+    assert_rows(&db);
+    db.force_close();
+    drop(db);
+    let reopened = builder().resume().unwrap();
+    assert_rows(&reopened);
+    reopened.close().unwrap();
+}
+
+#[test]
 fn test_resolve_separated_array_batches_merges_and_resets_on_put() {
     let operator = Arc::new(BatchCountingMergeOperator::default());
     let first_pointer = VlogPointer::new(1, 10).to_bytes();

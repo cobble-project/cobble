@@ -196,6 +196,20 @@ where
 }
 
 #[inline]
+pub fn db_merge_bytes_batch_with_options<'a, I>(
+    db: &StructuredDb,
+    bucket: u16,
+    column: u16,
+    entries: I,
+    options: &StructuredWriteOptions,
+) -> Result<()>
+where
+    I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
+{
+    db.merge_bytes_batch_with_options(bucket, column, entries, options)
+}
+
+#[inline]
 pub fn db_put_borrowed_bytes_with_options<K>(
     db: &StructuredDb,
     bucket: u16,
