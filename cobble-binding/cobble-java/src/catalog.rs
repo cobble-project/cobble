@@ -903,7 +903,7 @@ fn file_catalog_from_handle_or_throw(
     Some(unsafe { &*(native_handle as *const RustFileCatalog) })
 }
 
-fn catalog_table_from_handle_or_throw(
+pub(crate) fn catalog_table_from_handle_or_throw(
     env: &mut JNIEnv,
     native_handle: jlong,
 ) -> Option<&'static RustCatalogTable> {

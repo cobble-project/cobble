@@ -324,7 +324,35 @@ impl TableScanSplit {
         runtime: Config,
         field_names: &[String],
         read_ahead_bytes: i64,
+        catalog: Option<&crate::catalog::CatalogTable>,
     ) -> Result<ScanSplitScanner> {
+        let runtime = if let Some(catalog) = catalog {
+            crate::runtime::validate_catalog_binding(&self.metadata, Some(catalog.table_id()))?;
+            if self.name != catalog.physical_name() {
+                return Err(TableError::InvalidSchema(
+                    "scan split belongs to another physical table".into(),
+                ));
+            }
+            if &self.metadata.schema != catalog.schema() {
+                return Err(TableError::InvalidSchema(
+                    "scan split does not match the selected catalog schema".into(),
+                ));
+            }
+            let scoped = catalog.scoped_config(runtime);
+            if self.source_volumes.iter().any(|fixed| {
+                !scoped.volumes.iter().any(|current| {
+                    current.kinds & fixed.kinds == fixed.kinds
+                        && cobble::ffi::same_volume_route(fixed, current)
+                })
+            }) {
+                return Err(TableError::InvalidSchema(
+                    "scan split source volumes do not match the catalog table storage".into(),
+                ));
+            }
+            scoped
+        } else {
+            runtime
+        };
         let compiled = compile_table(self.metadata.clone(), self.total_buckets)?;
         let mut options = build_scan_options_for_fields(&self.name, compiled, field_names)?;
         options.read_ahead_bytes = size::Size::from_const(read_ahead_bytes);

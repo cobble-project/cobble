@@ -140,6 +140,21 @@ public final class CatalogTable extends NativeObject {
         return new ReaderBuilder(this, runtime);
     }
 
+    /**
+     * Opens one assigned split of a fixed scan plan using this table's catalog-scoped storage.
+     *
+     * <p>The cursor preserves the plan's projection and remains usable after this table closes. The
+     * caller owns the cursor and must close it.
+     */
+    public synchronized TableScanCursor openScan(
+            Config runtime, TableScanPlan plan, TableScanSplit split) {
+        Objects.requireNonNull(runtime, "runtime");
+        ensureOpen();
+        return Objects.requireNonNull(plan, "plan")
+                .assignedSplit(split)
+                .openTypedScanner(runtime, 0, nativeHandle);
+    }
+
     /** Starts a builder for one catalog-scoped table over a fixed shard snapshot. */
     public ReadOnlyTableBuilder readonlyTableBuilder(Config runtime) {
         Objects.requireNonNull(runtime, "runtime");

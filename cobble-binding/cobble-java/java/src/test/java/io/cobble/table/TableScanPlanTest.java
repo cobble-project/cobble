@@ -8,6 +8,7 @@ import io.cobble.ScanCursor;
 import io.cobble.ShardSnapshot;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -29,6 +30,71 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TableScanPlanTest {
+
+    @Test
+    void reopensProjectedCatalogScanAfterCatalogCloses(@TempDir Path warehouse) throws Exception {
+        Config.VolumeDescriptor volume = Config.VolumeDescriptor.singleVolume(warehouse.toString());
+        volume.accessId = "catalog-access";
+        volume.secretKey = "catalog-secret";
+        Config runtime = new Config().addVolume(volume).numColumns(1).totalBuckets(1);
+        List<String> namespace = Collections.singletonList("test");
+        TableSchema schema =
+                new TableSchema(
+                        Arrays.asList(
+                                new DataField(1, "id", LogicalTypes.int64()),
+                                new DataField(2, "value", LogicalTypes.string())),
+                        Collections.singletonList(1L),
+                        Collections.singletonList(1L));
+        TableIdentifier identifier = new TableIdentifier(namespace, "data");
+        TableScanCursor cursor;
+        try (FileCatalog catalog = FileCatalog.open(runtime, "catalog-scan")) {
+            catalog.createNamespace(namespace);
+            try (CatalogTable table = catalog.createTable(identifier, schema);
+                    Table writer = table.writerBuilder(runtime).bucket(0).open();
+                    TableSnapshotCommitter committer = table.snapshotCommitter(runtime, 1)) {
+                writer.put(Arrays.asList(Value.int64(7), Value.string("seven")));
+                long snapshotId =
+                        committer.commitBatch(1L, Collections.singletonList(writer.snapshot())).id;
+                TableScanPlan plan;
+                try (TableReader reader =
+                        table.readerBuilder(runtime).globalSnapshot(snapshotId).open()) {
+                    plan = roundTrip(reader.scanPlan().project(Collections.singletonList("value")));
+                }
+                TableScanSplit split = plan.splits().get(0);
+                TableScanSplit unassigned =
+                        plan.partitionAfter(split, 0, new byte[] {1}).after.splits().get(0);
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> table.openScan(runtime, plan, unassigned));
+
+                try (CatalogTable other =
+                        catalog.createTable(new TableIdentifier(namespace, "other"), schema)) {
+                    assertThrows(
+                            IllegalStateException.class,
+                            () -> other.openScan(runtime, plan, split));
+                }
+                Config otherRuntime =
+                        new Config().addVolume(warehouse.resolve("another-warehouse").toString());
+                try (FileCatalog other = FileCatalog.open(otherRuntime, "catalog-scan")) {
+                    other.createNamespace(namespace);
+                    try (CatalogTable sameId = other.createTable(identifier, schema)) {
+                        assertEquals(table.tableId(), sameId.tableId());
+                        IllegalStateException wrongWarehouse =
+                                assertThrows(
+                                        IllegalStateException.class,
+                                        () -> sameId.openScan(otherRuntime, plan, split));
+                        assertTrue(wrongWarehouse.getMessage().contains("source volumes"));
+                    }
+                }
+
+                cursor = table.openScan(runtime, plan, split);
+            }
+        }
+        try (TableScanCursor scan = cursor) {
+            assertEquals(Collections.singletonList(Value.string("seven")), scan.nextRow());
+            assertNull(scan.nextRow());
+        }
+    }
 
     @Test
     void recursiveProjectionSurvivesSerializationSplitAndPartition() throws Exception {

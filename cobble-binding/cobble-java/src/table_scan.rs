@@ -1,3 +1,4 @@
+use crate::catalog::catalog_table_from_handle_or_throw;
 use crate::scan::ScanCursorHandle;
 use crate::util::{
     decode_java_string, decode_u64_from_jlong, parse_config_json, throw_illegal_argument,
@@ -56,50 +57,62 @@ pub extern "system" fn Java_io_cobble_table_TableScanPlan_splitsNative(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_cobble_table_TableScanSplit_openScannerNative<'local>(
+pub extern "system" fn Java_io_cobble_table_TableScanSplit_openSplitScannerNative<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
+    catalog_handle: jlong,
     config_json: JString<'local>,
     split_json: JString<'local>,
     field_names: JObjectArray<'local>,
     read_ahead_bytes: jint,
     direct: jboolean,
 ) -> jobject {
+    // Zero means no catalog. For a nonzero handle, Java holds the CatalogTable monitor
+    // until this call returns; the scanner must not retain the borrowed table.
+    let catalog = if catalog_handle == 0 {
+        None
+    } else {
+        let Some(catalog) = catalog_table_from_handle_or_throw(&mut env, catalog_handle) else {
+            return std::ptr::null_mut();
+        };
+        Some(catalog)
+    };
+    let env = &mut env;
     if read_ahead_bytes < 0 {
         throw_illegal_argument(
-            &mut env,
+            env,
             format!("readAheadBytes out of range: {read_ahead_bytes}"),
         );
         return std::ptr::null_mut();
     }
-    let config_json = match decode_java_string(&mut env, config_json) {
+    let config_json = match decode_java_string(env, config_json) {
         Ok(value) => value,
         Err(error) => {
-            throw_illegal_argument(&mut env, error);
+            throw_illegal_argument(env, error);
             return std::ptr::null_mut();
         }
     };
-    let Some(config) = parse_config_json(&mut env, &config_json) else {
+    let Some(config) = parse_config_json(env, &config_json) else {
         return std::ptr::null_mut();
     };
-    let split_json = match decode_java_string(&mut env, split_json) {
+    let split_json = match decode_java_string(env, split_json) {
         Ok(value) => value,
         Err(error) => {
-            throw_illegal_argument(&mut env, error);
+            throw_illegal_argument(env, error);
             return std::ptr::null_mut();
         }
     };
     let split = match serde_json::from_str::<TableScanSplit>(&split_json) {
         Ok(value) => value,
         Err(error) => {
-            throw_illegal_argument(&mut env, format!("invalid table scan split JSON: {error}"));
+            throw_illegal_argument(env, format!("invalid table scan split JSON: {error}"));
             return std::ptr::null_mut();
         }
     };
-    let field_names = match decode_string_array(&mut env, &field_names) {
+    let field_names = match decode_string_array(env, &field_names) {
         Ok(value) => value,
         Err(error) => {
-            throw_illegal_argument(&mut env, error);
+            throw_illegal_argument(env, error);
             return std::ptr::null_mut();
         }
     };
@@ -108,10 +121,11 @@ pub extern "system" fn Java_io_cobble_table_TableScanSplit_openScannerNative<'lo
         config,
         &field_names,
         i64::from(read_ahead_bytes),
+        catalog,
     ) {
         Ok(value) => value,
         Err(error) => {
-            throw_illegal_state(&mut env, error.to_string());
+            throw_illegal_state(env, error.to_string());
             return std::ptr::null_mut();
         }
     };
@@ -126,7 +140,7 @@ pub extern "system" fn Java_io_cobble_table_TableScanSplit_openScannerNative<'lo
         Err(error) => {
             // SAFETY: `handle` was allocated immediately above and was not passed to Java.
             let _ = unsafe { Box::from_raw(handle as *mut ScanCursorHandle) };
-            throw_illegal_state(&mut env, format!("failed to create scan cursor: {error}"));
+            throw_illegal_state(env, format!("failed to create scan cursor: {error}"));
             std::ptr::null_mut()
         }
     }

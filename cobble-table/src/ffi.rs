@@ -295,6 +295,7 @@ pub fn open_projected_scan(
     runtime: Config,
     field_names: &[String],
     read_ahead_bytes: i64,
+    catalog: Option<&crate::catalog::CatalogTable>,
 ) -> Result<ScanSplitScanner> {
-    split.create_projected_raw_scanner(runtime, field_names, read_ahead_bytes)
+    split.create_projected_raw_scanner(runtime, field_names, read_ahead_bytes, catalog)
 }

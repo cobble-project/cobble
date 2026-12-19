@@ -201,12 +201,14 @@ impl CatalogTable {
         table.refresh_schema().map_err(Into::into)
     }
 
+    pub(crate) fn scoped_config(&self, runtime: Config) -> Config {
+        self.runtime_context.scoped_config(runtime, self.table_id())
+    }
+
     /// Build an owned snapshot reader for this table using its catalog-managed shared storage.
     pub fn reader_builder(&self, runtime: Config) -> CatalogResult<TableReaderBuilder> {
-        let context = &self.runtime_context;
-        let config = context.scoped_config(runtime, self.table_id());
         Ok(TableReaderBuilder::from_catalog(
-            config,
+            self.scoped_config(runtime),
             physical_table_name(self.table_id()),
             self.table_id(),
         ))
@@ -214,10 +216,8 @@ impl CatalogTable {
 
     /// Build an owned shard snapshot table for this catalog table.
     pub fn readonly_table_builder(&self, runtime: Config) -> CatalogResult<ReadOnlyTableBuilder> {
-        let context = &self.runtime_context;
-        let config = context.scoped_config(runtime, self.table_id());
         Ok(ReadOnlyTableBuilder::from_catalog(
-            config,
+            self.scoped_config(runtime),
             physical_table_name(self.table_id()),
             self.table_id(),
         ))
@@ -240,8 +240,7 @@ impl CatalogTable {
 
     /// Open the core coordinator in this table's global snapshot namespace.
     pub fn coordinator(&self, runtime: Config) -> CatalogResult<DbCoordinator> {
-        let context = &self.runtime_context;
-        let config = context.scoped_config(runtime, self.table_id());
+        let config = self.scoped_config(runtime);
         Ok(DbCoordinator::open(CoordinatorConfig::from_config(
             &config,
         ))?)

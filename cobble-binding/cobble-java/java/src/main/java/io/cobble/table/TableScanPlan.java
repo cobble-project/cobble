@@ -199,9 +199,12 @@ public final class TableScanPlan implements Serializable {
     public TableReadProvider<List<Value>, ?> open(Config config, TableScanSplit split)
             throws Exception {
         Objects.requireNonNull(config, "config");
-        Objects.requireNonNull(split, "split");
+        return assignedSplit(split).open(config);
+    }
+
+    TableScanSplit assignedSplit(TableScanSplit split) {
         requireAssignedSplit(split);
-        return split.withReadContext(readContext).open(config);
+        return split.withReadContext(readContext);
     }
 
     /** Opens a sequential logical cursor across this plan's assigned fixed splits. */

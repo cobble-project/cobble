@@ -224,7 +224,7 @@ public class TableScanSplit implements Serializable {
      * transforms are applied before rows are returned.
      */
     public ScanCursor openScanner(Config config, List<String> fieldNames, int readAheadBytes) {
-        return (ScanCursor) openScanner(config, fieldNames, readAheadBytes, false);
+        return (ScanCursor) openScanner(config, fieldNames, readAheadBytes, false, 0L);
     }
 
     /**
@@ -236,11 +236,17 @@ public class TableScanSplit implements Serializable {
      */
     public DirectScanCursor openDirectScanner(
             Config config, List<String> fieldNames, int readAheadBytes) {
-        return (DirectScanCursor) openScanner(config, fieldNames, readAheadBytes, true);
+        return (DirectScanCursor) openScanner(config, fieldNames, readAheadBytes, true, 0L);
     }
 
+    // A catalogHandle of 0L means a standalone scan using the supplied config directly.
+    // CatalogTable.openScan passes a live handle so native code can scope storage to the table.
     private NativeObject openScanner(
-            Config config, List<String> fieldNames, int readAheadBytes, boolean direct) {
+            Config config,
+            List<String> fieldNames,
+            int readAheadBytes,
+            boolean direct,
+            long catalogHandle) {
         requireNative();
         if (config == null) {
             throw new IllegalArgumentException("config must not be null");
@@ -268,7 +274,8 @@ public class TableScanSplit implements Serializable {
         }
         NativeLoader.load();
         NativeObject cursor =
-                openScannerNative(config.toJson(), splitJson, names, readAheadBytes, direct);
+                openSplitScannerNative(
+                        catalogHandle, config.toJson(), splitJson, names, readAheadBytes, direct);
         if (cursor == null) {
             throw new IllegalStateException("failed to open table scan cursor");
         }
@@ -284,13 +291,20 @@ public class TableScanSplit implements Serializable {
      * <p>{@link #openScanner(Config, List, int)} remains an independent raw column-selection path.
      */
     public TableScanCursor openTypedScanner(Config config, int readAheadBytes) {
-        requireNative();
+        return openTypedScanner(config, readAheadBytes, 0L);
+    }
+
+    TableScanCursor openTypedScanner(Config config, int readAheadBytes, long catalogHandle) {
         NativeTableScanProjection projection = nativeProjection();
-        DirectScanCursor cursor = openDirectScanner(config, projection.fieldNames, readAheadBytes);
+        DirectScanCursor cursor =
+                (DirectScanCursor)
+                        openScanner(
+                                config, projection.fieldNames, readAheadBytes, true, catalogHandle);
         return new TableScanCursor(cursor, cursor, projection::decode);
     }
 
-    private static native NativeObject openScannerNative(
+    private static native NativeObject openSplitScannerNative(
+            long catalogHandle,
             String configJson,
             String splitJson,
             String[] fieldNames,
