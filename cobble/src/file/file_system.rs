@@ -162,6 +162,21 @@ impl FileSystemRegistry {
         self.get_or_register_volume(&volume)
     }
 
+    pub(crate) fn get_or_register_volume_for_probe(
+        &self,
+        volume: &VolumeDescriptor,
+    ) -> Result<Option<Arc<dyn FileSystem>>> {
+        // OpenDAL's local builder creates its root if missing. Keep that out of read-only probes.
+        if let Ok(normalized) = normalize_storage_path_to_url(&volume.base_dir)
+            && let Ok(url) = Url::parse(&normalized)
+            && (url.scheme() == "fs" || (!cfg!(unix) && url.scheme() == "file"))
+            && !OpendalFileSystem::local_probe_root_exists(&url, volume.custom_options.clone())?
+        {
+            return Ok(None);
+        }
+        self.get_or_register_volume(volume).map(Some)
+    }
+
     pub fn get_or_register_volume(&self, volume: &VolumeDescriptor) -> Result<Arc<dyn FileSystem>> {
         let base_dir = volume.base_dir.clone();
         let normalized = match normalize_storage_path_to_url(&base_dir) {

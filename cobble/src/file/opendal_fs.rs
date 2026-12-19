@@ -22,6 +22,35 @@ pub struct OpendalFileSystem {
 }
 
 impl OpendalFileSystem {
+    pub(super) fn local_probe_root_exists(
+        url: &Url,
+        custom_options: Option<HashMap<String, String>>,
+    ) -> Result<bool> {
+        let (_, options) = opendal_options(url, None, None, custom_options)?;
+        let exists = |path: &String| {
+            std::path::Path::new(path).try_exists().map_err(|err| {
+                Error::IoError(format!(
+                    "Failed to check local filesystem directory {path}: {err}"
+                ))
+            })
+        };
+        let root = options
+            .get("root")
+            .expect("local filesystem options include a root");
+        if !exists(root)? {
+            return Ok(false);
+        }
+        if let Some(dir) = options.get("atomic_write_dir")
+            && !exists(dir)?
+        {
+            return Err(Error::ConfigError(
+                "Read-only probe cannot initialize a missing OpenDAL atomic write directory"
+                    .to_string(),
+            ));
+        }
+        Ok(true)
+    }
+
     #[cfg(windows)]
     fn local_path(&self, path: &str) -> Option<PathBuf> {
         self.local_root

@@ -150,6 +150,19 @@ public final class SnapshotTools {
     }
 
     /**
+     * Check whether the configured metadata volume has a published global snapshot pointer.
+     *
+     * <p>This recognizes both ordinary and atomically published pointers without opening a
+     * coordinator or writing to storage. It does not validate the pointer or its manifest.
+     */
+    public static boolean hasCurrentGlobalSnapshot(Config config) {
+        if (config == null) {
+            throw new IllegalArgumentException("config must not be null");
+        }
+        return hasCurrentGlobalSnapshotFromJson(config.toJson());
+    }
+
+    /**
      * Load a fixed global manifest without opening shard data or a writable coordinator.
      *
      * <p>The manifest path must be absolute and accessible through {@code config}'s metadata
@@ -228,6 +241,8 @@ public final class SnapshotTools {
 
     private static native String loadShardSnapshotFromJson(
             String configJson, String dbId, String manifestPath);
+
+    private static native boolean hasCurrentGlobalSnapshotFromJson(String configJson);
 
     private static native String loadGlobalSnapshotFromJson(String configJson, String manifestPath);
 

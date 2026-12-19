@@ -1,5 +1,5 @@
 //! Coordinator node for global snapshot manifests.
-use crate::config::VolumeDescriptor;
+use crate::config::{Config, VolumeDescriptor, VolumeUsageKind};
 use crate::coordinator::CoordinatorConfig;
 use crate::coordinator::file::MetadataWriter;
 use crate::db_state::bucket_range_fits_total;
@@ -65,6 +65,14 @@ impl GlobalSnapshotManifest {
     }
 }
 
+fn coordinator_metadata_volume(volumes: &[VolumeDescriptor]) -> Result<&VolumeDescriptor> {
+    volumes
+        .iter()
+        .find(|volume| volume.supports(VolumeUsageKind::Meta))
+        .or_else(|| volumes.first())
+        .ok_or_else(|| IoError("No volumes configured for coordinator node".to_string()))
+}
+
 /// Coordinator node that materializes global snapshots on shared storage.
 pub struct DbCoordinator {
     config: CoordinatorConfig,
@@ -81,19 +89,8 @@ impl DbCoordinator {
             build_version_string(),
             build_commit_short_id()
         );
-        let registry = FileSystemRegistry::new();
-        let volumes = if config.volumes.is_empty() {
-            return Err(IoError(
-                "No volumes configured for coordinator node".to_string(),
-            ));
-        } else {
-            config.volumes.clone()
-        };
-        let meta_volume = volumes
-            .iter()
-            .find(|volume| volume.supports(crate::config::VolumeUsageKind::Meta))
-            .unwrap_or_else(|| volumes.first().expect("No meta volume exists"));
-        let fs = registry.get_or_register_volume(meta_volume)?;
+        let meta_volume = coordinator_metadata_volume(&config.volumes)?;
+        let fs = FileSystemRegistry::new().get_or_register_volume(meta_volume)?;
         // ensure snapshot directory exists
         if !fs.exists(SNAPSHOT_DIR)? {
             fs.create_dir(SNAPSHOT_DIR)?;
@@ -111,6 +108,17 @@ impl DbCoordinator {
             retained: DashSet::new(),
             publication: Mutex::new(()),
         })
+    }
+
+    /// Check for a published global snapshot pointer without opening a coordinator or writing
+    /// storage. This does not read or validate the pointer payload or the referenced manifest.
+    pub fn has_current_global_snapshot(config: &Config) -> Result<bool> {
+        let meta_volume = coordinator_metadata_volume(&config.volumes)?;
+        let Some(fs) = FileSystemRegistry::new().get_or_register_volume_for_probe(meta_volume)?
+        else {
+            return Ok(false);
+        };
+        atomic_replace::exists(fs.as_ref(), &global_snapshot_current_path())
     }
 
     /// Create a new global snapshot description from bucket-level snapshots.

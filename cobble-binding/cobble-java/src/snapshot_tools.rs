@@ -190,6 +190,32 @@ pub extern "system" fn Java_io_cobble_SnapshotTools_loadShardSnapshotFromJson(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_cobble_SnapshotTools_hasCurrentGlobalSnapshotFromJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    config_json: JString,
+) -> jboolean {
+    let config_json = match decode_java_string(&mut env, config_json) {
+        Ok(value) => value,
+        Err(err) => {
+            throw_illegal_argument(&mut env, err);
+            return JNI_FALSE;
+        }
+    };
+    let Some(config) = parse_config_json(&mut env, &config_json) else {
+        return JNI_FALSE;
+    };
+    match DbCoordinator::has_current_global_snapshot(&config) {
+        Ok(true) => JNI_TRUE,
+        Ok(false) => JNI_FALSE,
+        Err(err) => {
+            throw_illegal_state(&mut env, err.to_string());
+            JNI_FALSE
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_cobble_SnapshotTools_loadGlobalSnapshotFromJson(
     mut env: JNIEnv,
     _class: JClass,

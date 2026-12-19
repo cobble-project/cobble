@@ -319,6 +319,10 @@ fn non_atomic_current_replacement_keeps_global_snapshots_flat() {
         )),
         snapshot_retention: None,
     };
+    let probe_config = Config {
+        volumes: config.volumes.clone(),
+        ..Config::default()
+    };
     let mut node = DbCoordinator::open(config).unwrap();
     let fs = Arc::new(crate::file::atomic_replace::tests::TestFileSystem::new(
         node.fs.clone(),
@@ -352,6 +356,7 @@ fn non_atomic_current_replacement_keeps_global_snapshots_flat() {
         fs.exists(&format!("{}-ATOMIC/", global_snapshot_current_path()))
             .unwrap()
     );
+    assert!(DbCoordinator::has_current_global_snapshot(&probe_config).unwrap());
 }
 
 fn default_column_families() -> BTreeMap<String, SnapshotColumnFamily> {
