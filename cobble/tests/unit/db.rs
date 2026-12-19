@@ -2447,6 +2447,37 @@ fn test_db_write_batch_put_coalesces_with_flush() {
 
 #[test]
 #[serial(file)]
+fn test_db_column_batch_releases_frozen_memtable_before_oversized_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let db = open_db(Config {
+        memtable_buffer_count: 3,
+        ..config_with_small_memtable(root.path().to_str().unwrap())
+    });
+    // The large row plus its key and header needs more than two 128-byte buffers.
+    // The first row must be flushed and its frozen memtable reclaimed for the retry.
+    const LARGE: &[u8] = &[b'x'; 256];
+    let (tx, rx) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let entries: [(&[u8], &[u8]); 3] = [(b"a", b"first"), (b"b", LARGE), (b"c", b"last")];
+        db.put_column_batch_with_options(0, 0, entries, &WriteOptions::default())
+            .unwrap();
+        tx.send(db).unwrap();
+    });
+    let db = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("batch stalled while retrying the oversized row");
+    writer.join().unwrap();
+    for (key, expected) in [(b"a", b"first".as_slice()), (b"b", LARGE), (b"c", b"last")] {
+        assert_eq!(
+            db.get(0, key).unwrap().unwrap()[0].as_deref(),
+            Some(expected)
+        );
+    }
+    db.close().unwrap();
+}
+
+#[test]
+#[serial(file)]
 fn test_db_column_batch_rotates_memtables_without_losing_entries() {
     let root = "/tmp/db_column_batch_rotation";
     cleanup_test_root(root);

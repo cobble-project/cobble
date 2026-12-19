@@ -1399,6 +1399,8 @@ impl MemtableManager {
             let put_result = active.put_ref_or_replace(&key, &value, num_columns);
             if let Err(err) = put_result {
                 self.handle_memtable_put_error(&err, active, &key, &value)?;
+                // The retry may need the just-frozen memtable's memory budget.
+                drop(active_handle);
                 self.put_bound(&key, &value, bound_options)?;
                 return Ok(false);
             }
