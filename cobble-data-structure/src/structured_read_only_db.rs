@@ -3,7 +3,9 @@ use crate::structured_db::{
     StructuredSchema, combined_resolver, decode_row, load_structured_schema_from_cobble_schema,
 };
 use bytes::Bytes;
-use cobble::{Config, MergeOperatorResolver, ReadOnlyDb, ReadOnlyDbBuilder, Result};
+use cobble::{
+    Config, MergeOperatorResolver, ReadOnlyDb, ReadOnlyDbBuilder, Result, ShardSnapshotRef,
+};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -56,6 +58,17 @@ impl StructuredReadOnlyDbBuilder {
 
     pub fn open(self, snapshot_id: u64) -> Result<StructuredReadOnlyDb> {
         StructuredReadOnlyDb::from_db(self.inner.open(snapshot_id)?)
+    }
+
+    pub fn open_with_manifest_path(
+        self,
+        manifest_path: impl Into<String>,
+    ) -> Result<StructuredReadOnlyDb> {
+        StructuredReadOnlyDb::from_db(self.inner.open_with_manifest_path(manifest_path)?)
+    }
+
+    pub fn open_shard_snapshot(self, shard: &ShardSnapshotRef) -> Result<StructuredReadOnlyDb> {
+        StructuredReadOnlyDb::from_db(self.inner.open_shard_snapshot(shard)?)
     }
 }
 
@@ -167,9 +180,19 @@ impl StructuredReadOnlyDb {
         range: Range<&[u8]>,
         options: &StructuredScanOptions,
     ) -> Result<StructuredDbIterator> {
+        self.scan_with_options_bounds(bucket, Some(range.start), Some(range.end), options)
+    }
+
+    pub fn scan_with_options_bounds(
+        &self,
+        bucket: u16,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        options: &StructuredScanOptions,
+    ) -> Result<StructuredDbIterator> {
         let inner = self
             .db
-            .scan_with_options(bucket, range, options.as_cobble())?;
+            .scan_with_options_bounds(bucket, start, end, options.as_cobble())?;
         let projected_schema = options.resolve_projected_schema_cached(&self.structured_schema)?;
         Ok(StructuredDbIterator::new(inner, projected_schema, 0))
     }

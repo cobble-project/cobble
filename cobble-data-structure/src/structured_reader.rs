@@ -202,9 +202,19 @@ impl StructuredReader {
         range: Range<&[u8]>,
         options: &StructuredScanOptions,
     ) -> Result<StructuredDbIterator> {
-        let inner = self
-            .reader
-            .scan_with_options(bucket_id, range, options.as_cobble())?;
+        self.scan_with_options_bounds(bucket_id, Some(range.start), Some(range.end), options)
+    }
+
+    pub fn scan_with_options_bounds(
+        &mut self,
+        bucket_id: u16,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        options: &StructuredScanOptions,
+    ) -> Result<StructuredDbIterator> {
+        let inner =
+            self.reader
+                .scan_with_options_bounds(bucket_id, start, end, options.as_cobble())?;
         self.refresh_structured_schema_if_changed()?;
         let projected_schema = options.resolve_projected_schema_cached(&self.structured_schema)?;
         Ok(StructuredDbIterator::new(inner, projected_schema, 0))
