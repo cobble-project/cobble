@@ -61,10 +61,6 @@ pub(crate) fn checked_usize(value: u64, name: &str) -> BridgeResult<usize> {
     usize::try_from(value).map_err(|_| input_error(&format!("{name} exceeds the supported size")))
 }
 
-pub(crate) fn checked_u32(value: usize, name: &str) -> BridgeResult<u32> {
-    u32::try_from(value).map_err(|_| input_error(&format!("{name} exceeds u32::MAX")))
-}
-
 pub(crate) fn checked_u64(value: usize, name: &str) -> BridgeResult<u64> {
     u64::try_from(value).map_err(|_| input_error(&format!("{name} exceeds u64::MAX")))
 }

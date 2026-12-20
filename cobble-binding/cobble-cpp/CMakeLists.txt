@@ -91,7 +91,8 @@ set_target_properties(
 add_dependencies(cobble_cpp_rust cobble_cpp_cargo)
 
 add_library(cobble_cpp SHARED cpp/convert.cpp cpp/error.cpp cpp/options.cpp
-                              cpp/write_batch.cpp cpp/scan.cpp cpp/database.cpp
+                              cpp/write_batch.cpp cpp/column_batch.cpp
+                              cpp/scan.cpp cpp/database.cpp
                               cpp/multi_get.cpp cpp/snapshot.cpp cpp/schema.cpp
                               cpp/lifecycle.cpp cpp/metrics.cpp
                               cpp/sharded_db.cpp cpp/rescale.cpp

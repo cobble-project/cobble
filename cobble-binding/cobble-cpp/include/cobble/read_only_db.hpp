@@ -42,6 +42,10 @@ class COBBLE_CPP_API ReadOnlyDb final {
                                            const ReadOptions& options) const;
   [[nodiscard]] OwnedMultiGetResult MultiGet(
       std::span<const MultiGetKey> keys, const ReadOptions& options = {}) const;
+  // Writes a CBRB batch. Output must not overlap the supplied key bytes.
+  [[nodiscard]] BufferResult MultiGetInto(
+      std::span<const MultiGetKey> keys, MutableBytesView output,
+      const ReadOptions& options = {}) const;
   [[nodiscard]] ScanCursor Scan(
       BucketId bucket, std::optional<BytesView> start_inclusive = std::nullopt,
       std::optional<BytesView> end_exclusive = std::nullopt,

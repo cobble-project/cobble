@@ -1,120 +1,101 @@
 use bytes::Bytes;
-use std::{mem, slice};
+use cobble_binding::{ReadOptions, ffi::encode_raw_batch};
 
 use crate::{
     BridgeResult,
     database::NativeDatabase,
+    encoding::encoded_buffer_result,
     error::{format_cobble_error, input_error},
     ffi,
     options::{checked_u64, checked_usize, to_read_options},
+    sharded_db::NativeShardedDatabase,
 };
 
-#[repr(C)]
-struct KeyDescriptor {
-    bucket: u16,
-    _padding: u16,
-    data: *const u8,
-    len: usize,
-}
+type MultiGetRows = Vec<Option<Vec<Option<Bytes>>>>;
 
 pub(crate) struct NativeMultiGetResult {
-    pub(crate) rows: Vec<Option<Vec<Option<Bytes>>>>,
+    rows: MultiGetRows,
 }
 
-/// Borrows the caller's key buffers for one synchronous `multi_get` call.
-///
-/// # Safety
-///
-/// `descriptor_address` must point to `count` naturally aligned `KeyDescriptor`
-/// values created by the private C++ wrapper. Every non-empty descriptor must
-/// point to a readable key buffer that remains alive until this function
-/// returns. No borrowed address escapes this call.
-pub(crate) unsafe fn borrowed_keys<'a>(
-    descriptor_address: usize,
-    count: u64,
-) -> BridgeResult<Vec<(u16, &'a [u8])>> {
-    let count = checked_usize(count, "multi-get key count")?;
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    if descriptor_address == 0 {
-        return Err(input_error("multi-get descriptors must not be null"));
-    }
-    if !descriptor_address.is_multiple_of(mem::align_of::<KeyDescriptor>()) {
-        return Err(input_error("multi-get descriptors are not aligned"));
-    }
-    let byte_len = count
-        .checked_mul(mem::size_of::<KeyDescriptor>())
-        .ok_or_else(|| input_error("multi-get descriptor size overflows"))?;
-    if byte_len > isize::MAX as usize {
-        return Err(input_error("multi-get descriptor array is too large"));
-    }
-    descriptor_address
-        .checked_add(byte_len)
-        .ok_or_else(|| input_error("multi-get descriptor address overflows"))?;
+fn fetch_rows(
+    keys: &[ffi::NativeMultiGetKey<'_>],
+    options: &ffi::NativeReadOptions,
+    fetch: impl FnOnce(&[(u16, &[u8])], &ReadOptions) -> cobble_binding::Result<MultiGetRows>,
+) -> BridgeResult<MultiGetRows> {
+    let keys: Vec<_> = keys.iter().map(|key| (key.bucket, key.key)).collect();
+    fetch(&keys, &to_read_options(options)?).map_err(format_cobble_error)
+}
 
-    // SAFETY: the private C++ wrapper satisfies the function contract above;
-    // alignment, null, byte-size, and address overflow were checked first.
-    let descriptors =
-        unsafe { slice::from_raw_parts(descriptor_address as *const KeyDescriptor, count) };
-    descriptors
-        .iter()
-        .map(|entry| {
-            if entry.len == 0 {
-                return Ok((entry.bucket, &[][..]));
-            }
-            if entry.data.is_null() {
-                return Err(input_error("multi-get key data must not be null"));
-            }
-            (entry.data as usize)
-                .checked_add(entry.len)
-                .ok_or_else(|| input_error("multi-get key address overflows"))?;
-            // `isize::MAX` is also the maximum length accepted by
-            // `slice::from_raw_parts` even when `usize` is wider.
-            if entry.len > isize::MAX as usize {
-                return Err(input_error("multi-get key length is too large"));
-            }
-            // SAFETY: the private wrapper keeps each span alive and readable
-            // for the duration of this synchronous bridge call.
-            Ok((entry.bucket, unsafe {
-                slice::from_raw_parts(entry.data, entry.len)
-            }))
-        })
-        .collect()
+pub(crate) fn multi_get_owned(
+    keys: &[ffi::NativeMultiGetKey<'_>],
+    options: &ffi::NativeReadOptions,
+    fetch: impl FnOnce(&[(u16, &[u8])], &ReadOptions) -> cobble_binding::Result<MultiGetRows>,
+) -> BridgeResult<Box<NativeMultiGetResult>> {
+    Ok(Box::new(NativeMultiGetResult {
+        rows: fetch_rows(keys, options, fetch)?,
+    }))
+}
+
+pub(crate) fn multi_get_into(
+    keys: &[ffi::NativeMultiGetKey<'_>],
+    output: &mut [u8],
+    options: &ffi::NativeReadOptions,
+    fetch: impl FnOnce(&[(u16, &[u8])], &ReadOptions) -> cobble_binding::Result<MultiGetRows>,
+) -> BridgeResult<ffi::NativeBufferResult> {
+    let rows = fetch_rows(keys, options, fetch)?;
+    debug_assert_eq!(rows.len(), keys.len());
+    let required = encode_raw_batch(
+        keys.iter()
+            .zip(&rows)
+            .map(|(key, row)| (key.bucket, key.key, row.as_deref())),
+        false,
+        false,
+        output,
+    )
+    .map_err(input_error)?;
+    encoded_buffer_result(required, output.len(), rows.len())
 }
 
 pub(crate) fn native_database_multi_get(
     db: &NativeDatabase,
-    descriptor_address: usize,
-    count: u64,
+    keys: &[ffi::NativeMultiGetKey<'_>],
     options: &ffi::NativeReadOptions,
 ) -> BridgeResult<Box<NativeMultiGetResult>> {
-    // SAFETY: this function is called only by the private C++ wrapper, and the
-    // borrowed descriptors are consumed before returning across the bridge.
-    let keys = unsafe { borrowed_keys(descriptor_address, count)? };
-    Ok(Box::new(NativeMultiGetResult {
-        rows: db
-            .db
-            .multi_get_with_options(&keys, &to_read_options(options)?)
-            .map_err(format_cobble_error)?,
-    }))
+    multi_get_owned(keys, options, |keys, options| {
+        db.db.multi_get_with_options(keys, options)
+    })
+}
+
+pub(crate) fn native_database_multi_get_into(
+    db: &NativeDatabase,
+    keys: &[ffi::NativeMultiGetKey<'_>],
+    output: &mut [u8],
+    options: &ffi::NativeReadOptions,
+) -> BridgeResult<ffi::NativeBufferResult> {
+    multi_get_into(keys, output, options, |keys, options| {
+        db.db.multi_get_with_options(keys, options)
+    })
 }
 
 pub(crate) fn native_sharded_database_multi_get(
-    db: &crate::sharded_db::NativeShardedDatabase,
-    descriptor_address: usize,
-    count: u64,
+    db: &NativeShardedDatabase,
+    keys: &[ffi::NativeMultiGetKey<'_>],
     options: &ffi::NativeReadOptions,
 ) -> BridgeResult<Box<NativeMultiGetResult>> {
-    // SAFETY: this function is called only by the private C++ wrapper, and the
-    // borrowed descriptors are consumed before returning across the bridge.
-    let keys = unsafe { borrowed_keys(descriptor_address, count)? };
-    Ok(Box::new(NativeMultiGetResult {
-        rows: db
-            .db
-            .multi_get_with_options(&keys, &to_read_options(options)?)
-            .map_err(format_cobble_error)?,
-    }))
+    multi_get_owned(keys, options, |keys, options| {
+        db.db.multi_get_with_options(keys, options)
+    })
+}
+
+pub(crate) fn native_sharded_database_multi_get_into(
+    db: &NativeShardedDatabase,
+    keys: &[ffi::NativeMultiGetKey<'_>],
+    output: &mut [u8],
+    options: &ffi::NativeReadOptions,
+) -> BridgeResult<ffi::NativeBufferResult> {
+    multi_get_into(keys, output, options, |keys, options| {
+        db.db.multi_get_with_options(keys, options)
+    })
 }
 
 fn row(rows: &NativeMultiGetResult, index: u64) -> BridgeResult<&Option<Vec<Option<Bytes>>>> {

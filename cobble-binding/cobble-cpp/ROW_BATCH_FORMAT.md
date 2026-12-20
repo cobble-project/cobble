@@ -1,8 +1,9 @@
 # Caller-owned row batch format
 
-`ScanCursor::NextBatchInto` writes a compact, versioned byte stream into the
-caller's buffer. Integers are little-endian and fields are packed; consumers
-must not use aligned pointer casts. Read integers with `memcpy` or equivalent.
+`ScanCursor::NextBatchInto` and raw `MultiGetInto` write a compact, versioned
+byte stream into the caller's buffer. Integers are little-endian and fields are
+packed; consumers must not use aligned pointer casts. Read integers with
+`memcpy` or equivalent.
 
 ## Version 1
 
@@ -22,7 +23,7 @@ Each row follows immediately:
 | Type | Meaning |
 | --- | --- |
 | `u16` | bucket id |
-| `u16` | row flags; reserved in version 1 and written as zero |
+| `u16` | row flags: bit 0 means the requested row was not found |
 | `u32` | key length |
 | `u32` | column count |
 | `byte[key length]` | key payload |
@@ -30,14 +31,21 @@ Each row follows immediately:
 Each column then contains a `u64` length followed by that many payload bytes.
 The sentinel `UINT64_MAX` represents an absent column and has no payload.
 
-Rows and columns are contiguous and have no padding. Unknown header flag bits
-and nonzero row flags must be ignored by version-1 readers so compatible flags
-can be introduced later.
+Rows and columns are contiguous and have no padding. Readers should ignore
+unknown header and row flag bits.
 
 If a caller buffer is too small, `NextBatchInto` returns
 `BufferStatus::kBufferTooSmall` and the exact `bytes_required`. It retains the
-pending rows, so a retry with a sufficiently large buffer produces the same
-batch without skipping scan results.
+pending rows and leaves the buffer unchanged, so a retry with sufficient space
+produces the same batch without skipping scan results. Scan rows are always
+found and have zero row flags.
+
+`MultiGetInto` uses zero header flags and emits one row per input key, in input
+order, including duplicate keys. Missing rows retain their bucket and key and
+have no columns. An empty key list produces the 24-byte header with zero rows.
+The output must not overlap the input key bytes. A short buffer remains
+unchanged; the returned `row_count` counts all requested rows. A retry runs
+the multi-get again and may see different data if the underlying view changes.
 
 ## Structured version 1
 

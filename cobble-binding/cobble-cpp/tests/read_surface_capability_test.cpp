@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -17,9 +18,11 @@ using cobble_test::Bytes;
 using cobble_test::FileUrl;
 using cobble_test::String;
 
-std::string Config(const std::filesystem::path& root) {
+std::string Config(const std::filesystem::path& root, int num_columns = 1) {
   return R"({"volumes":[{"base_dir":")" + FileUrl(root) +
-         R"(","kinds":["meta","primary_data_priority_high","snapshot"]}],"num_columns":1,"total_buckets":4,"memtable_capacity":"8KB","base_file_size":"16KB","block_cache_size":0,"snapshot_retention":20,"wal_enabled":false})";
+         R"(","kinds":["meta","primary_data_priority_high","snapshot"]}],"num_columns":)" +
+         std::to_string(num_columns) +
+         R"(,"total_buckets":4,"memtable_capacity":"8KB","base_file_size":"16KB","block_cache_size":0,"snapshot_retention":20,"wal_enabled":false})";
 }
 
 void WriteFile(const std::filesystem::path& path, std::string_view contents) {
@@ -38,6 +41,160 @@ void ExpectError(cobble::ErrorCode code, const auto& action) {
     rejected = error.Code() == code;
   }
   COBBLE_CHECK(rejected);
+}
+
+constexpr std::string_view kBatchKey{"k\0y", 3};
+
+void WriteColumnBatches(const auto& db) {
+  cobble::WriteOptions options;
+  options.column_family = "default";
+  options.await_durable = false;
+  db.Put(0, Bytes("keep"), 1, Bytes("retained"));
+  db.Put(1, Bytes(kBatchKey), 0, Bytes("in bucket 1"));
+  {
+    std::string key(kBatchKey);
+    std::string value = "winner";
+    const std::array puts = {
+        cobble::ColumnEntry{Bytes(key), Bytes("base")},
+        cobble::ColumnEntry{Bytes(key), Bytes(value)},
+        cobble::ColumnEntry{Bytes("remove"), Bytes("to delete")},
+        cobble::ColumnEntry{Bytes("keep"), Bytes("also delete")},
+        cobble::ColumnEntry{Bytes("empty"), cobble::BytesView{}},
+    };
+    db.PutColumnBatch(0, 0, puts, options);
+    const std::array merges = {
+        cobble::ColumnEntry{Bytes(key), Bytes("-first")},
+        cobble::ColumnEntry{Bytes(key), Bytes("-second")},
+    };
+    db.MergeColumnBatch(0, 0, merges, options);
+  }
+  const std::array deletes = {Bytes("remove"), Bytes("keep")};
+  db.DeleteColumnBatch(0, 0, deletes, options);
+  db.PutColumnBatch(0, 0, {});
+  db.MergeColumnBatch(0, 0, {});
+  db.DeleteColumnBatch(0, 0, {});
+
+  const auto found = db.Get(0, Bytes(kBatchKey));
+  COBBLE_CHECK(String(found.Column(0)) == "winner-first-second");
+  const auto keep = db.Get(0, Bytes("keep"));
+  COBBLE_CHECK(!keep.HasColumn(0));
+  COBBLE_CHECK(String(keep.Column(1)) == "retained");
+  COBBLE_CHECK(!db.Get(0, Bytes("remove")).Found());
+}
+
+std::vector<cobble::Byte> ReadRawBatch(auto& db) {
+  std::string key(kBatchKey);
+  const std::array keys = {
+      cobble::MultiGetKey{0, Bytes(key)},
+      cobble::MultiGetKey{0, Bytes("remove")},
+      cobble::MultiGetKey{1, Bytes(key)},
+      cobble::MultiGetKey{0, Bytes("keep")},
+      cobble::MultiGetKey{0, Bytes("empty")},
+      cobble::MultiGetKey{0, Bytes(key)},
+  };
+  cobble::ReadOptions options;
+  options.columns = {1, 0};
+  std::array<cobble::Byte, 4> tiny{0xa5, 0xa5, 0xa5, 0xa5};
+  const auto needed = db.MultiGetInto(keys, tiny, options);
+  COBBLE_CHECK(needed.status == cobble::BufferStatus::kBufferTooSmall);
+  COBBLE_CHECK(needed.bytes_written == 0 && needed.row_count == keys.size());
+  COBBLE_CHECK((tiny == std::array<cobble::Byte, 4>{0xa5, 0xa5, 0xa5, 0xa5}));
+  std::vector<cobble::Byte> output(needed.bytes_required + 1, 0xa5);
+  const auto result = db.MultiGetInto(keys, output, options);
+  COBBLE_CHECK(result.status == cobble::BufferStatus::kOk);
+  COBBLE_CHECK(result.row_count == keys.size());
+  COBBLE_CHECK(result.bytes_written == needed.bytes_required);
+  COBBLE_CHECK(result.bytes_required == result.bytes_written);
+  COBBLE_CHECK(output.back() == 0xa5);
+  output.pop_back();
+  return output;
+}
+
+void CheckRawBatch(cobble::BytesView output) {
+  std::size_t offset = 0;
+  const auto bytes = [&](std::string_view expected) {
+    COBBLE_CHECK(offset + expected.size() <= output.size());
+    COBBLE_CHECK(String(output.subspan(offset, expected.size())) == expected);
+    offset += expected.size();
+  };
+  const auto le = [&](std::uint64_t expected, std::size_t size) {
+    COBBLE_CHECK(offset + size <= output.size());
+    for (std::size_t index = 0; index < size; ++index) {
+      COBBLE_CHECK(output[offset++] == (expected & 0xff));
+      expected >>= 8;
+    }
+    COBBLE_CHECK(expected == 0);
+  };
+  const auto row =
+      [&](cobble::BucketId bucket, std::string_view key,
+          std::initializer_list<std::optional<std::string_view>> columns) {
+        le(bucket, 2);
+        le(columns.size() == 0 ? 1 : 0, 2);
+        le(key.size(), 4);
+        le(columns.size(), 4);
+        bytes(key);
+        for (const auto& column : columns) {
+          le(column ? column->size()
+                    : std::numeric_limits<std::uint64_t>::max(),
+             8);
+          if (column) {
+            bytes(*column);
+          }
+        }
+      };
+  bytes("CBRB");
+  le(1, 2);
+  le(24, 2);
+  le(0, 4);  // No scan flags.
+  le(6, 4);
+  le(output.size(), 8);
+  row(0, kBatchKey, {std::nullopt, "winner-first-second"});
+  row(0, "remove", {});
+  row(1, kBatchKey, {std::nullopt, "in bucket 1"});
+  row(0, "keep", {"retained", std::nullopt});
+  row(0, "empty", {std::nullopt, ""});
+  row(0, kBatchKey, {std::nullopt, "winner-first-second"});
+  COBBLE_CHECK(offset == output.size());
+}
+
+void VerifyRawBatchApis(const std::filesystem::path& root) {
+  {
+    auto single = cobble::Database::Open(Config(root / "single", 2));
+    WriteColumnBatches(single);
+    CheckRawBatch(ReadRawBatch(single));
+
+    std::array<cobble::Byte, 24> output{};
+    const auto result = single.MultiGetInto({}, output);
+    COBBLE_CHECK(result.status == cobble::BufferStatus::kOk);
+    COBBLE_CHECK(result.bytes_written == 24 && result.row_count == 0);
+    COBBLE_CHECK(String(cobble::BytesView(output).first(4)) == "CBRB");
+    COBBLE_CHECK(output[12] == 0 && output[16] == 24);
+
+    const auto original = output;
+    auto buffer = cobble::MutableBytesView(output);
+    const std::array aliased = {cobble::MultiGetKey{0, buffer.subspan(1, 2)}};
+    ExpectError(cobble::ErrorCode::kInput,
+                [&] { (void)single.MultiGetInto(aliased, buffer.first(2)); });
+    ExpectError(cobble::ErrorCode::kInput, [&] {
+      (void)single.MultiGetInto(aliased, buffer.subspan(2, 2));
+    });
+    COBBLE_CHECK(output == original);
+    single.Close();
+  }
+  const auto config = Config(root / "sharded", 2);
+  auto db = cobble::Db::Open(config);
+  WriteColumnBatches(db);
+  CheckRawBatch(ReadRawBatch(db));
+  const std::array shards = {db.TakeSnapshot()};
+  const auto snapshot = cobble::BuildGlobalSnapshot(4, 1, shards);
+  const auto from_reader = [&] {
+    auto reader = cobble::Reader::Open(config, snapshot);
+    return ReadRawBatch(reader);
+  }();
+  CheckRawBatch(from_reader);
+  const auto read_only = cobble::ReadOnlyDb::Open(config, shards.front());
+  CheckRawBatch(ReadRawBatch(read_only));
+  db.Close();
 }
 
 std::vector<std::pair<cobble::BucketId, std::string>> Collect(
@@ -406,6 +563,7 @@ void VerifyReaders(const std::string& config,
 int main() {
   try {
     cobble_test::TempDirectory directory("cobble-cpp-read-surface");
+    VerifyRawBatchApis(directory.path());
     const auto db_root = directory.path() / "database";
     const auto config = Config(db_root);
     COBBLE_CHECK(!cobble::HasCurrentGlobalSnapshot(config));

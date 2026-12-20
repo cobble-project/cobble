@@ -1,9 +1,7 @@
 use crate::error::format_cobble_error;
 use crate::{
     database::{native_database_close, native_database_put, open_database},
-    encoding::{
-        STATUS_BUFFER_TOO_SMALL, STATUS_END, STATUS_OK, batch_encoded_len, encode_batch_into,
-    },
+    encoding::{STATUS_BUFFER_TOO_SMALL, STATUS_END, STATUS_OK},
     ffi, native_database_scan, native_scan_cursor_next_batch_into,
     scan::{NativeBatch, NativeBatchRow},
 };
@@ -32,8 +30,8 @@ fn encodes_little_endian_versioned_batch_with_null_columns() {
         true,
         false,
     );
-    let mut encoded = vec![0; batch_encoded_len(&batch).unwrap()];
-    encode_batch_into(&batch, &mut encoded).unwrap();
+    let mut encoded = vec![0; 60];
+    assert_eq!(batch.encode_into(&mut encoded).unwrap(), encoded.len());
 
     assert_eq!(&encoded[..4], b"CBRB");
     assert_eq!(u16::from_le_bytes(encoded[4..6].try_into().unwrap()), 1);
@@ -59,10 +57,9 @@ fn encodes_little_endian_versioned_batch_with_null_columns() {
 #[test]
 fn too_small_batch_buffer_can_be_checked_without_mutating_output() {
     let batch = batch(Vec::new(), true, false);
-    let required = batch_encoded_len(&batch).unwrap();
-    let output = vec![0xa5; required - 1];
-    assert!(output.len() < required);
-    assert_eq!(output, vec![0xa5; required - 1]);
+    let mut output = [0xa5; 23];
+    assert_eq!(batch.encode_into(&mut output).unwrap(), 24);
+    assert_eq!(output, [0xa5; 23]);
 }
 
 #[test]

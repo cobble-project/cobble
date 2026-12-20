@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,6 +20,11 @@
 #include <cobble/write_batch.hpp>
 
 namespace cobble {
+
+struct ColumnEntry {
+  BytesView key;
+  BytesView value;
+};
 
 class COBBLE_CPP_API OwnedRow final {
  public:
@@ -70,6 +76,17 @@ class COBBLE_CPP_API Database final {
               const WriteOptions& options = {}) const;
   void Merge(BucketId bucket, BytesView key, ColumnIndex column,
              BytesView value, const WriteOptions& options = {}) const;
+  // Entries are borrowed for the call and applied in order, not atomically.
+  // If an operation fails, an applied prefix may remain.
+  void PutColumnBatch(BucketId bucket, ColumnIndex column,
+                      std::span<const ColumnEntry> entries,
+                      const WriteOptions& options = {}) const;
+  void MergeColumnBatch(BucketId bucket, ColumnIndex column,
+                        std::span<const ColumnEntry> entries,
+                        const WriteOptions& options = {}) const;
+  void DeleteColumnBatch(BucketId bucket, ColumnIndex column,
+                         std::span<const BytesView> keys,
+                         const WriteOptions& options = {}) const;
   void Write(WriteBatch batch, bool await_durable = true) const;
 
   [[nodiscard]] OwnedRow Get(BucketId bucket, BytesView key,
@@ -79,6 +96,10 @@ class COBBLE_CPP_API Database final {
                                            const ReadOptions& options) const;
   [[nodiscard]] OwnedMultiGetResult MultiGet(
       std::span<const MultiGetKey> keys, const ReadOptions& options = {}) const;
+  // Writes a CBRB batch. Output must not overlap the supplied key bytes.
+  [[nodiscard]] BufferResult MultiGetInto(
+      std::span<const MultiGetKey> keys, MutableBytesView output,
+      const ReadOptions& options = {}) const;
 
   [[nodiscard]] ScanCursor Scan(BucketId bucket,
                                 std::optional<BytesView> start_inclusive,

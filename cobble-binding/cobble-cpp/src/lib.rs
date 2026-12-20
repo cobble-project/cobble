@@ -4,6 +4,7 @@
 //! exposes only opaque Rust owners, shared option/result values, and borrowed
 //! byte slices to that wrapper.
 
+mod column_batch;
 mod coordinator;
 mod database;
 mod distributed_scan;
@@ -24,6 +25,7 @@ mod write_batch;
 mod structured;
 mod structured_bridge;
 
+use column_batch::{native_database_column_batch, native_sharded_database_column_batch};
 use coordinator::*;
 use database::{
     NativeDatabase, NativeRow, native_database_close, native_database_delete,
@@ -44,9 +46,10 @@ use lifecycle::{
 };
 use metrics::{native_database_metrics, native_sharded_database_metrics};
 use multi_get::{
-    NativeMultiGetResult, native_database_multi_get, native_multi_get_column,
-    native_multi_get_column_count, native_multi_get_found, native_multi_get_has_column,
-    native_multi_get_row_count, native_sharded_database_multi_get,
+    NativeMultiGetResult, native_database_multi_get, native_database_multi_get_into,
+    native_multi_get_column, native_multi_get_column_count, native_multi_get_found,
+    native_multi_get_has_column, native_multi_get_row_count, native_sharded_database_multi_get,
+    native_sharded_database_multi_get_into,
 };
 use read_only_db::*;
 use reader::*;
@@ -100,6 +103,19 @@ mod ffi {
         ttl_seconds: u32,
         column_family: String,
         await_durable: bool,
+    }
+    struct NativeColumnEntry<'a> {
+        key: &'a [u8],
+        value: &'a [u8],
+    }
+    enum NativeColumnBatchOperation {
+        Put,
+        Merge,
+        Delete,
+    }
+    struct NativeMultiGetKey<'a> {
+        bucket: u16,
+        key: &'a [u8],
     }
     struct NativeScanOptions {
         column_family: String,
@@ -273,6 +289,14 @@ mod ffi {
             value: &[u8],
             options: &NativeWriteOptions,
         ) -> Result<()>;
+        fn native_database_column_batch(
+            db: &NativeDatabase,
+            bucket: u16,
+            column: u16,
+            entries: &[NativeColumnEntry<'_>],
+            operation: NativeColumnBatchOperation,
+            options: &NativeWriteOptions,
+        ) -> Result<()>;
         fn native_database_write_batch(
             db: &NativeDatabase,
             batch: Box<NativeWriteBatch>,
@@ -360,10 +384,15 @@ mod ffi {
         fn native_database_set_time(db: &NativeDatabase, unix_seconds: u32);
         fn native_database_multi_get(
             db: &NativeDatabase,
-            descriptors: usize,
-            count: u64,
+            keys: &[NativeMultiGetKey<'_>],
             options: &NativeReadOptions,
         ) -> Result<Box<NativeMultiGetResult>>;
+        fn native_database_multi_get_into(
+            db: &NativeDatabase,
+            keys: &[NativeMultiGetKey<'_>],
+            output: &mut [u8],
+            options: &NativeReadOptions,
+        ) -> Result<NativeBufferResult>;
         fn native_multi_get_row_count(rows: &NativeMultiGetResult) -> u64;
         fn native_multi_get_found(rows: &NativeMultiGetResult, row: u64) -> bool;
         fn native_multi_get_column_count(rows: &NativeMultiGetResult, row: u64) -> Result<u64>;
@@ -521,6 +550,14 @@ mod ffi {
             value: &[u8],
             options: &NativeWriteOptions,
         ) -> Result<()>;
+        fn native_sharded_database_column_batch(
+            db: &NativeShardedDatabase,
+            bucket: u16,
+            column: u16,
+            entries: &[NativeColumnEntry<'_>],
+            operation: NativeColumnBatchOperation,
+            options: &NativeWriteOptions,
+        ) -> Result<()>;
         fn native_sharded_database_write_batch(
             db: &NativeShardedDatabase,
             batch: Box<NativeWriteBatch>,
@@ -541,10 +578,15 @@ mod ffi {
         ) -> Result<NativeBufferResult>;
         fn native_sharded_database_multi_get(
             db: &NativeShardedDatabase,
-            descriptors: usize,
-            count: u64,
+            keys: &[NativeMultiGetKey<'_>],
             options: &NativeReadOptions,
         ) -> Result<Box<NativeMultiGetResult>>;
+        fn native_sharded_database_multi_get_into(
+            db: &NativeShardedDatabase,
+            keys: &[NativeMultiGetKey<'_>],
+            output: &mut [u8],
+            options: &NativeReadOptions,
+        ) -> Result<NativeBufferResult>;
         fn native_sharded_database_scan(
             db: &NativeShardedDatabase,
             bucket: u16,
@@ -684,10 +726,15 @@ mod ffi {
         ) -> Result<NativeBufferResult>;
         fn native_read_only_database_multi_get(
             db: &NativeReadOnlyDatabase,
-            descriptors: usize,
-            count: u64,
+            keys: &[NativeMultiGetKey<'_>],
             options: &NativeReadOptions,
         ) -> Result<Box<NativeMultiGetResult>>;
+        fn native_read_only_database_multi_get_into(
+            db: &NativeReadOnlyDatabase,
+            keys: &[NativeMultiGetKey<'_>],
+            output: &mut [u8],
+            options: &NativeReadOptions,
+        ) -> Result<NativeBufferResult>;
         fn native_read_only_database_scan(
             db: &NativeReadOnlyDatabase,
             bucket: u16,
@@ -733,10 +780,15 @@ mod ffi {
         ) -> Result<NativeBufferResult>;
         fn native_reader_multi_get(
             reader: &mut NativeReader,
-            descriptors: usize,
-            count: u64,
+            keys: &[NativeMultiGetKey<'_>],
             options: &NativeReadOptions,
         ) -> Result<Box<NativeMultiGetResult>>;
+        fn native_reader_multi_get_into(
+            reader: &mut NativeReader,
+            keys: &[NativeMultiGetKey<'_>],
+            output: &mut [u8],
+            options: &NativeReadOptions,
+        ) -> Result<NativeBufferResult>;
         fn native_reader_scan(
             reader: &mut NativeReader,
             bucket: u16,

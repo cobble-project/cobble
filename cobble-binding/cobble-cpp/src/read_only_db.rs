@@ -9,7 +9,7 @@ use crate::{
     error::format_cobble_error,
     ffi,
     metrics::metrics,
-    multi_get::{NativeMultiGetResult, borrowed_keys},
+    multi_get::{NativeMultiGetResult, multi_get_into, multi_get_owned},
     options::{checked_u64, to_read_options, to_scan_options, to_single_column_read_options},
     scan::{NativeScanCursor, native_scan_cursor_from_db_iterator},
     schema::native_schema,
@@ -131,19 +131,23 @@ pub(crate) fn native_read_only_database_get_column_into(
 
 pub(crate) fn native_read_only_database_multi_get(
     db: &NativeReadOnlyDatabase,
-    descriptor_address: usize,
-    count: u64,
+    keys: &[ffi::NativeMultiGetKey<'_>],
     options: &ffi::NativeReadOptions,
 ) -> BridgeResult<Box<NativeMultiGetResult>> {
-    // SAFETY: the private C++ wrapper keeps descriptor and key storage alive
-    // for this synchronous bridge call.
-    let keys = unsafe { borrowed_keys(descriptor_address, count)? };
-    Ok(Box::new(NativeMultiGetResult {
-        rows: db
-            .db
-            .multi_get_with_options(&keys, &to_read_options(options)?)
-            .map_err(format_cobble_error)?,
-    }))
+    multi_get_owned(keys, options, |keys, options| {
+        db.db.multi_get_with_options(keys, options)
+    })
+}
+
+pub(crate) fn native_read_only_database_multi_get_into(
+    db: &NativeReadOnlyDatabase,
+    keys: &[ffi::NativeMultiGetKey<'_>],
+    output: &mut [u8],
+    options: &ffi::NativeReadOptions,
+) -> BridgeResult<ffi::NativeBufferResult> {
+    multi_get_into(keys, output, options, |keys, options| {
+        db.db.multi_get_with_options(keys, options)
+    })
 }
 
 pub(crate) fn native_read_only_database_scan(

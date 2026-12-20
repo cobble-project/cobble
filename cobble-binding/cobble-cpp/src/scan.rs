@@ -1,15 +1,13 @@
 use crate::{
     BridgeResult,
     database::{NativeDatabase, NativeDatabaseOwner, NativeRow},
-    encoding::{
-        STATUS_BUFFER_TOO_SMALL, batch_encoded_len, batch_status, buffer_result, encode_batch_into,
-    },
+    encoding::{STATUS_BLOCK_BOUNDARY, STATUS_END, buffer_result, encoded_buffer_result},
     error::{format_cobble_error, input_error},
     ffi,
     options::{checked_nonzero_usize, checked_u64, checked_usize, to_scan_options},
 };
 use bytes::Bytes;
-use cobble_binding::{DbIterator, ScanSplitScanner};
+use cobble_binding::{DbIterator, ScanSplitScanner, ffi::encode_raw_batch};
 
 pub(crate) struct NativeBatchRow {
     pub(crate) bucket: u16,
@@ -21,6 +19,20 @@ pub(crate) struct NativeBatch {
     pub(crate) rows: Vec<NativeBatchRow>,
     pub(crate) end: bool,
     pub(crate) stopped_at_block_boundary: bool,
+}
+
+impl NativeBatch {
+    pub(crate) fn encode_into(&self, output: &mut [u8]) -> BridgeResult<usize> {
+        encode_raw_batch(
+            self.rows
+                .iter()
+                .map(|row| (row.bucket, row.key.as_ref(), Some(row.columns.as_slice()))),
+            self.end,
+            self.stopped_at_block_boundary,
+            output,
+        )
+        .map_err(input_error)
+    }
 }
 
 pub(crate) struct NativeScanCursor {
@@ -185,29 +197,20 @@ pub(crate) fn native_scan_cursor_next_batch_into(
         .as_ref()
         .ok_or_else(|| "CB_INVALID_STATE: pending scan batch was not initialized".to_string())?;
     if batch.rows.is_empty() {
-        let status = batch_status(batch);
+        let status = if batch.stopped_at_block_boundary {
+            STATUS_BLOCK_BOUNDARY
+        } else {
+            STATUS_END
+        };
         cursor.pending_batch = None;
         return Ok(buffer_result(status, 0, 0, 0));
     }
-    let required = batch_encoded_len(batch)?;
-    let row_count = checked_u64(batch.rows.len(), "batch row count")?;
-    if output.len() < required {
-        return Ok(buffer_result(
-            STATUS_BUFFER_TOO_SMALL,
-            0,
-            checked_u64(required, "batch encoded length")?,
-            row_count,
-        ));
+    let required = batch.encode_into(output)?;
+    let result = encoded_buffer_result(required, output.len(), batch.rows.len())?;
+    if output.len() >= required {
+        cursor.pending_batch = None;
     }
-    encode_batch_into(batch, &mut output[..required])?;
-    let status = batch_status(batch);
-    cursor.pending_batch = None;
-    Ok(buffer_result(
-        status,
-        checked_u64(required, "batch encoded length")?,
-        checked_u64(required, "batch encoded length")?,
-        row_count,
-    ))
+    Ok(result)
 }
 
 pub(crate) fn native_scan_cursor_resume_after_block_boundary(
