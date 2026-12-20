@@ -1,6 +1,9 @@
 //! FFI-only helpers re-exported for language bridge crates.
 
+mod raw_batch;
+
 pub use cobble::ffi::*;
+pub use raw_batch::encode_raw_batch;
 
 /// Language bindings require complete, non-overlapping bucket assignments before
 /// handing a caller-supplied set of shards to the coordinator.

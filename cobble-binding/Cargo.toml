@@ -49,5 +49,6 @@ storage-sftp = [
 ]
 
 [dependencies]
+bytes = { workspace = true }
 cobble = { workspace = true, features = ["ffi"] }
 cobble-data-structure = { workspace = true, features = ["ffi"] }
