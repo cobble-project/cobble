@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -115,6 +116,15 @@ LoadShardSnapshotMetadata(std::string_view config_json, std::string_view db_id,
     std::string_view config_json, std::string_view manifest_path);
 [[nodiscard]] COBBLE_CPP_API GlobalSnapshot LoadGlobalSnapshotMetadataFile(
     std::string_view config_path, std::string_view manifest_path);
+
+// Tests for the CURRENT pointer without opening a coordinator or reading it.
+[[nodiscard]] COBBLE_CPP_API bool HasCurrentGlobalSnapshot(
+    std::string_view config_json);
+// Builds a fixed manifest without publishing it. The shard ranges must cover
+// [0, total_buckets) exactly once, and each shard must include schema metadata.
+[[nodiscard]] COBBLE_CPP_API GlobalSnapshot
+BuildGlobalSnapshot(std::uint32_t total_buckets, SnapshotId snapshot,
+                    std::span<const ShardSnapshot> shards);
 
 class COBBLE_CPP_API PendingSnapshot final {
  public:

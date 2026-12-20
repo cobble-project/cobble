@@ -83,12 +83,17 @@ OwnedRow Reader::Get(BucketId bucket, BytesView key) {
   return Get(bucket, key, impl_->default_read_options);
 }
 
-ScanCursor Reader::Scan(BucketId bucket, BytesView start_inclusive,
-                        BytesView end_exclusive, const ScanOptions &options) {
+ScanCursor Reader::Scan(BucketId bucket,
+                        std::optional<BytesView> start_inclusive,
+                        std::optional<BytesView> end_exclusive,
+                        const ScanOptions &options) {
   auto native = detail::Translate([&] {
     return structured_ffi::native_structured_reader_scan(
-        *impl_->native, bucket, detail::RustBytes(start_inclusive),
-        detail::RustBytes(end_exclusive), *options.impl_->native);
+        *impl_->native, bucket,
+        detail::RustBytes(start_inclusive.value_or(BytesView{})),
+        start_inclusive.has_value(),
+        detail::RustBytes(end_exclusive.value_or(BytesView{})),
+        end_exclusive.has_value(), *options.impl_->native);
   });
   return ScanCursor(std::make_unique<ScanCursor::Impl>(std::move(native)));
 }

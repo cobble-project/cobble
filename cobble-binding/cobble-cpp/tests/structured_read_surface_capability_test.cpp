@@ -154,6 +154,17 @@ int main() {
         path.string(), left_first.snapshot_id, left.Id());
     COBBLE_CHECK(fixed.Id() == left.Id());
     COBBLE_CHECK(fixed.Get(0, Bytes("both")).ListSize(1) == 2);
+    using ReadOnlyDb = cobble::structured::ReadOnlyDb;
+    const auto direct =
+        ReadOnlyDb::OpenFromManifest(config, left_first.manifest_path);
+    COBBLE_CHECK(direct.Id() == left.Id());
+    COBBLE_CHECK(direct.Get(0, Bytes("both")).ListSize(1) == 2);
+    const auto explicit_id = ReadOnlyDb::OpenFromManifest(
+        config, left_first.manifest_path, left.Id());
+    COBBLE_CHECK(explicit_id.Get(0, Bytes("both")).ListSize(1) == 2);
+    COBBLE_CHECK(direct.Scan(0).Next(10).RowCount() == 2);
+    COBBLE_CHECK(direct.Scan(0, std::nullopt, Bytes("")).Next(10).RowCount() ==
+                 0);
     std::array<cobble::Byte, 1> tiny{};
     auto needed = fixed.GetInto(0, Bytes("both"), tiny);
     COBBLE_CHECK(needed.status == cobble::BufferStatus::kBufferTooSmall);
@@ -167,11 +178,17 @@ int main() {
     output.resize(needed.bytes_required);
     CheckCsrb(output, fixed.MultiGetInto(fixed_keys, output), 2);
     auto fixed_cursor = [&] {
-      auto temporary = cobble::structured::ReadOnlyDb::Open(
-          config, left_first.snapshot_id, left.Id());
-      return temporary.Scan(0, Bytes("a"), Bytes("z"));
+      auto temporary = [&] {
+        const auto reference = loaded.shards.front();
+        return ReadOnlyDb::Open(config, reference);
+      }();
+      COBBLE_CHECK(temporary.Get(0, Bytes("both")).ListSize(1) == 2);
+      std::string end = "null-list";
+      return temporary.Scan(0, std::nullopt, Bytes(end));
     }();
-    COBBLE_CHECK(fixed_cursor.Next(10).RowCount() == 2);
+    auto fixed_batch = fixed_cursor.Next(10);
+    COBBLE_CHECK(fixed_batch.RowCount() == 1);
+    COBBLE_CHECK(String(fixed_batch.Key(0)) == "both");
 
     auto pinned = cobble::structured::Reader::OpenFile(path.string(), first.id);
     auto current = cobble::structured::Reader::OpenCurrent(config);
@@ -199,6 +216,12 @@ int main() {
     COBBLE_CHECK(current.CurrentGlobalSnapshot().id == first.id);
     COBBLE_CHECK(!current.ListGlobalSnapshots().empty());
     CheckReads(current);
+    COBBLE_CHECK(pinned.Scan(0).Next(10).RowCount() == 2);
+    COBBLE_CHECK(pinned.Scan(0, std::nullopt, Bytes("")).Next(10).RowCount() ==
+                 0);
+    auto from_start = pinned.Scan(0, Bytes("null-list")).Next(10);
+    COBBLE_CHECK(from_start.RowCount() == 1);
+    COBBLE_CHECK(String(from_start.Key(0)) == "null-list");
     auto cursor = [&] {
       auto temporary = cobble::structured::Reader::Open(config, first.id);
       return temporary.Scan(0, Bytes("a"), Bytes("z"));

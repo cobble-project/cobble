@@ -196,7 +196,9 @@ pub(crate) mod ffi {
             reader: &mut NativeStructuredReader,
             bucket: u16,
             start: &[u8],
+            has_start: bool,
             end: &[u8],
+            has_end: bool,
             options: &NativeStructuredScanOptions,
         ) -> Result<Box<NativeStructuredScanCursor>>;
         fn native_structured_reader_current_schema(
@@ -223,6 +225,16 @@ pub(crate) mod ffi {
             config_path: &str,
             snapshot_id: u64,
             db_id: &str,
+        ) -> Result<Box<NativeStructuredReadOnlyDb>>;
+        fn native_structured_read_only_db_open_from_manifest(
+            config_json: &str,
+            manifest_path: &str,
+            db_id: &str,
+            has_db_id: bool,
+        ) -> Result<Box<NativeStructuredReadOnlyDb>>;
+        fn native_structured_read_only_db_open_shard_snapshot(
+            config_json: &str,
+            shard: NativeShardSnapshot,
         ) -> Result<Box<NativeStructuredReadOnlyDb>>;
         fn native_structured_read_only_db_id(db: &NativeStructuredReadOnlyDb) -> &str;
         fn native_structured_read_only_db_current_schema(
@@ -258,7 +270,9 @@ pub(crate) mod ffi {
             db: &NativeStructuredReadOnlyDb,
             bucket: u16,
             start: &[u8],
+            has_start: bool,
             end: &[u8],
+            has_end: bool,
             options: &NativeStructuredScanOptions,
         ) -> Result<Box<NativeStructuredScanCursor>>;
 

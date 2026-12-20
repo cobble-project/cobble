@@ -1,4 +1,4 @@
-use cobble_binding::{Config, CoordinatorConfig, DbCoordinator, ShardSnapshotMetadata};
+use cobble_binding::{Config, CoordinatorConfig, DbCoordinator, ffi::validate_shard_coverage};
 
 use crate::{
     BridgeResult,
@@ -28,34 +28,32 @@ pub(crate) fn native_coordinator_open_file(
     open(Config::from_path(config_path).map_err(format_cobble_error)?)
 }
 
-fn validate_coverage(total_buckets: u32, shards: &[ShardSnapshotMetadata]) -> BridgeResult<()> {
-    if total_buckets == 0 || total_buckets > u32::from(u16::MAX) + 1 {
-        return Err(input_error("total_buckets must be in range 1..=65536"));
-    }
-    if shards.is_empty() {
-        return Err(input_error("shard snapshots must not be empty"));
-    }
-    let mut covered = vec![false; total_buckets as usize];
-    for shard in shards {
-        for range in &shard.ranges {
-            if u32::from(*range.end()) >= total_buckets {
-                return Err(input_error("shard range exceeds total_buckets"));
-            }
-            for bucket in range.clone() {
-                let slot = &mut covered[bucket as usize];
-                if *slot {
-                    return Err(input_error("shard ranges overlap"));
-                }
-                *slot = true;
-            }
-        }
-    }
-    if covered.iter().any(|covered| !covered) {
-        return Err(input_error(
-            "shard ranges must cover every bucket exactly once",
-        ));
-    }
-    Ok(())
+pub(crate) fn native_has_current_global_snapshot(config_json: &str) -> BridgeResult<bool> {
+    opendal::install_default();
+    let config = Config::from_json_str(config_json).map_err(format_cobble_error)?;
+    DbCoordinator::has_current_global_snapshot(&config).map_err(format_cobble_error)
+}
+
+fn build_global_snapshot(
+    total_buckets: u32,
+    snapshot_id: u64,
+    shards: Vec<ffi::NativeShardSnapshot>,
+) -> BridgeResult<cobble_binding::GlobalSnapshotManifest> {
+    let shards = shards
+        .into_iter()
+        .map(shard_snapshot_metadata)
+        .collect::<BridgeResult<Vec<_>>>()?;
+    validate_shard_coverage(total_buckets, &shards).map_err(input_error)?;
+    DbCoordinator::build_global_snapshot(total_buckets, shards, snapshot_id)
+        .map_err(format_cobble_error)
+}
+
+pub(crate) fn native_build_global_snapshot(
+    total_buckets: u32,
+    snapshot_id: u64,
+    shards: Vec<ffi::NativeShardSnapshot>,
+) -> BridgeResult<ffi::NativeSnapshot> {
+    build_global_snapshot(total_buckets, snapshot_id, shards).map(snapshot)
 }
 
 pub(crate) fn native_coordinator_materialize_global_snapshot(
@@ -64,15 +62,7 @@ pub(crate) fn native_coordinator_materialize_global_snapshot(
     snapshot_id: u64,
     shards: Vec<ffi::NativeShardSnapshot>,
 ) -> BridgeResult<ffi::NativeSnapshot> {
-    let shards = shards
-        .into_iter()
-        .map(shard_snapshot_metadata)
-        .collect::<BridgeResult<Vec<_>>>()?;
-    validate_coverage(total_buckets, &shards)?;
-    let global = coordinator
-        .coordinator
-        .take_global_snapshot_with_id(total_buckets, shards, snapshot_id)
-        .map_err(format_cobble_error)?;
+    let global = build_global_snapshot(total_buckets, snapshot_id, shards)?;
     coordinator
         .coordinator
         .materialize_global_snapshot(&global)

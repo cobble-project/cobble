@@ -8,6 +8,22 @@
 
 namespace cobble {
 
+bool HasCurrentGlobalSnapshot(std::string_view config_json) {
+  return detail::Translate([&] {
+    return ffi::native_has_current_global_snapshot(
+        detail::RustStr(config_json));
+  });
+}
+
+GlobalSnapshot BuildGlobalSnapshot(std::uint32_t total_buckets,
+                                   SnapshotId snapshot,
+                                   std::span<const ShardSnapshot> shards) {
+  return detail::ToGlobalSnapshot(detail::Translate([&] {
+    return ffi::native_build_global_snapshot(
+        total_buckets, snapshot, detail::ToNativeShardSnapshots(shards));
+  }));
+}
+
 DbCoordinator::DbCoordinator(std::unique_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {}
 DbCoordinator::DbCoordinator(DbCoordinator&&) noexcept = default;

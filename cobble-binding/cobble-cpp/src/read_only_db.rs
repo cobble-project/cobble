@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cobble_binding::{Config, ReadOnlyDb};
+use cobble_binding::{Config, ReadOnlyDb, ReadOnlyDbBuilder};
 
 use crate::{
     BridgeResult,
@@ -13,6 +13,7 @@ use crate::{
     options::{checked_u64, to_read_options, to_scan_options, to_single_column_read_options},
     scan::{NativeScanCursor, native_scan_cursor_from_db_iterator},
     schema::native_schema,
+    snapshot::shard_snapshot_reference,
 };
 
 pub(crate) struct NativeReadOnlyDatabase {
@@ -52,6 +53,36 @@ pub(crate) fn native_read_only_database_open_file(
         snapshot_id,
         db_id,
     )
+}
+
+pub(crate) fn native_read_only_database_open_from_manifest(
+    config_json: &str,
+    manifest_path: &str,
+    db_id: &str,
+    has_db_id: bool,
+) -> BridgeResult<Box<NativeReadOnlyDatabase>> {
+    opendal::install_default();
+    let config = Config::from_json_str(config_json).map_err(format_cobble_error)?;
+    let mut builder = ReadOnlyDbBuilder::new(config);
+    if has_db_id {
+        builder = builder.db_id(db_id);
+    }
+    builder
+        .open_with_manifest_path(manifest_path)
+        .map(|db| Box::new(NativeReadOnlyDatabase { db: Arc::new(db) }))
+        .map_err(format_cobble_error)
+}
+
+pub(crate) fn native_read_only_database_open_shard_snapshot(
+    config_json: &str,
+    shard: ffi::NativeShardSnapshot,
+) -> BridgeResult<Box<NativeReadOnlyDatabase>> {
+    opendal::install_default();
+    let config = Config::from_json_str(config_json).map_err(format_cobble_error)?;
+    ReadOnlyDbBuilder::new(config)
+        .open_shard_snapshot(&shard_snapshot_reference(shard)?)
+        .map(|db| Box::new(NativeReadOnlyDatabase { db: Arc::new(db) }))
+        .map_err(format_cobble_error)
 }
 
 pub(crate) fn native_read_only_database_id(db: &NativeReadOnlyDatabase) -> &str {

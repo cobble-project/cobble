@@ -34,6 +34,27 @@ ReadOnlyDb ReadOnlyDb::OpenFile(std::string_view config_path,
   return ReadOnlyDb(std::make_unique<Impl>(std::move(native)));
 }
 
+ReadOnlyDb ReadOnlyDb::Open(std::string_view config_json,
+                            const ShardSnapshot& shard) {
+  auto native = detail::Translate([&] {
+    return ffi::native_read_only_database_open_shard_snapshot(
+        detail::RustStr(config_json), detail::ToNativeShardSnapshot(shard));
+  });
+  return ReadOnlyDb(std::make_unique<Impl>(std::move(native)));
+}
+
+ReadOnlyDb ReadOnlyDb::OpenFromManifest(
+    std::string_view config_json, std::string_view manifest_path,
+    std::optional<std::string_view> source_db_id) {
+  auto native = detail::Translate([&] {
+    return ffi::native_read_only_database_open_from_manifest(
+        detail::RustStr(config_json), detail::RustStr(manifest_path),
+        detail::RustStr(source_db_id.value_or(std::string_view{})),
+        source_db_id.has_value());
+  });
+  return ReadOnlyDb(std::make_unique<Impl>(std::move(native)));
+}
+
 std::string ReadOnlyDb::Id() const {
   if (!impl_) {
     throw Error(ErrorCode::kInvalidState, "ReadOnlyDb has been moved from");

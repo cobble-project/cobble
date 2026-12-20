@@ -154,15 +154,22 @@ pub(crate) fn native_structured_reader_scan(
     reader: &mut NativeStructuredReader,
     bucket: u16,
     start: &[u8],
+    has_start: bool,
     end: &[u8],
+    has_end: bool,
     options: &NativeStructuredScanOptions,
 ) -> BridgeResult<Box<NativeStructuredScanCursor>> {
-    if start > end {
+    if has_start && has_end && start > end {
         return Err(input_error("reader scan start must not exceed end"));
     }
     let iterator = reader
         .reader
-        .scan_with_options(bucket, start..end, &options.options)
+        .scan_with_options_bounds(
+            bucket,
+            has_start.then_some(start),
+            has_end.then_some(end),
+            &options.options,
+        )
         .map_err(format_error)?;
     Ok(native_structured_scan_cursor_from_iterator(
         bucket, iterator,

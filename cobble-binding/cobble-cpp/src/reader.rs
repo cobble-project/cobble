@@ -158,15 +158,22 @@ pub(crate) fn native_reader_scan(
     reader: &mut NativeReader,
     bucket: u16,
     start: &[u8],
+    has_start: bool,
     end: &[u8],
+    has_end: bool,
     options: &ffi::NativeScanOptions,
 ) -> BridgeResult<Box<NativeScanCursor>> {
-    if start > end {
+    if has_start && has_end && start > end {
         return Err(input_error("reader scan start must not exceed end"));
     }
     let iterator = reader
         .reader
-        .scan_with_options(bucket, start..end, &to_scan_options(options)?)
+        .scan_with_options_bounds(
+            bucket,
+            has_start.then_some(start),
+            has_end.then_some(end),
+            &to_scan_options(options)?,
+        )
         .map_err(format_cobble_error)?;
     Ok(native_scan_cursor_from_db_iterator(bucket, iterator, None))
 }

@@ -48,10 +48,11 @@ class COBBLE_CPP_API Reader final {
                                            const ReadOptions& options);
   [[nodiscard]] OwnedMultiGetResult MultiGet(std::span<const MultiGetKey> keys,
                                              const ReadOptions& options = {});
-  // Reader's core API is explicitly bounded: [start_inclusive, end_exclusive).
-  [[nodiscard]] ScanCursor Scan(BucketId bucket, BytesView start_inclusive,
-                                BytesView end_exclusive,
-                                const ScanOptions& options = {});
+  // Bounds are inclusive at the start and exclusive at the end.
+  [[nodiscard]] ScanCursor Scan(
+      BucketId bucket, std::optional<BytesView> start_inclusive = std::nullopt,
+      std::optional<BytesView> end_exclusive = std::nullopt,
+      const ScanOptions& options = {});
 
   [[nodiscard]] ReaderMode Mode() const;
   [[nodiscard]] std::optional<SnapshotId> ConfiguredSnapshotId() const;

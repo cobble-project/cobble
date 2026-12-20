@@ -658,6 +658,16 @@ mod ffi {
             snapshot_id: u64,
             db_id: &str,
         ) -> Result<Box<NativeReadOnlyDatabase>>;
+        fn native_read_only_database_open_from_manifest(
+            config_json: &str,
+            manifest_path: &str,
+            db_id: &str,
+            has_db_id: bool,
+        ) -> Result<Box<NativeReadOnlyDatabase>>;
+        fn native_read_only_database_open_shard_snapshot(
+            config_json: &str,
+            shard: NativeShardSnapshot,
+        ) -> Result<Box<NativeReadOnlyDatabase>>;
         fn native_read_only_database_id(db: &NativeReadOnlyDatabase) -> &str;
         fn native_read_only_database_get(
             db: &NativeReadOnlyDatabase,
@@ -731,7 +741,9 @@ mod ffi {
             reader: &mut NativeReader,
             bucket: u16,
             start: &[u8],
+            has_start: bool,
             end: &[u8],
+            has_end: bool,
             options: &NativeScanOptions,
         ) -> Result<Box<NativeScanCursor>>;
         fn native_reader_mode(reader: &NativeReader) -> u8;
@@ -777,6 +789,12 @@ mod ffi {
         fn native_shard_snapshot_from_json(json: &str) -> Result<NativeShardSnapshot>;
         fn native_global_snapshot_to_json(snapshot: NativeSnapshot) -> Result<String>;
         fn native_global_snapshot_from_json(json: &str) -> Result<NativeSnapshot>;
+        fn native_has_current_global_snapshot(config_json: &str) -> Result<bool>;
+        fn native_build_global_snapshot(
+            total_buckets: u32,
+            snapshot_id: u64,
+            shards: Vec<NativeShardSnapshot>,
+        ) -> Result<NativeSnapshot>;
 
         fn native_coordinator_open(config_json: &str) -> Result<Box<NativeCoordinator>>;
         fn native_coordinator_open_file(config_path: &str) -> Result<Box<NativeCoordinator>>;

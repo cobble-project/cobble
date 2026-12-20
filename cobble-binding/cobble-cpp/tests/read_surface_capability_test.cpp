@@ -155,6 +155,21 @@ void VerifyReadOnly(const std::string& config,
                     const std::filesystem::path& config_path,
                     const cobble::Db& source,
                     const cobble::ShardSnapshot& snapshot) {
+  const auto direct =
+      cobble::ReadOnlyDb::OpenFromManifest(config, snapshot.manifest_path);
+  const auto explicit_id = cobble::ReadOnlyDb::OpenFromManifest(
+      config, snapshot.manifest_path, source.Id());
+  COBBLE_CHECK(direct.Id() == source.Id());
+  COBBLE_CHECK(String(direct.Get(0, Bytes("version")).Column(0)) == "old-left");
+  COBBLE_CHECK(Collect(direct.Scan(0)).size() == 3);
+  COBBLE_CHECK(String(explicit_id.Get(0, Bytes("version")).Column(0)) ==
+               "old-left");
+
+  auto mismatched = snapshot;
+  ++mismatched.snapshot_id;
+  ExpectError(cobble::ErrorCode::kInvalidState,
+              [&] { (void)cobble::ReadOnlyDb::Open(config, mismatched); });
+
   auto db = cobble::ReadOnlyDb::OpenFile(config_path.string(),
                                          snapshot.snapshot_id, source.Id());
   COBBLE_CHECK(db.Id() == source.Id());
@@ -199,11 +214,17 @@ void VerifyReadOnly(const std::string& config,
       [](const cobble::MetricSample& sample) { return !sample.name.empty(); }));
 
   auto surviving = [&] {
-    auto temporary =
-        cobble::ReadOnlyDb::Open(config, snapshot.snapshot_id, source.Id());
-    return temporary.Scan(0, std::nullopt, std::nullopt);
+    auto temporary = [&] {
+      auto reference = snapshot;
+      return cobble::ReadOnlyDb::Open(config, reference);
+    }();
+    COBBLE_CHECK(temporary.Id() == source.Id());
+    std::string start = "b";
+    return temporary.Scan(0, Bytes(start), std::nullopt);
   }();
-  COBBLE_CHECK(!Collect(std::move(surviving)).empty());
+  COBBLE_CHECK((Collect(std::move(surviving)) ==
+                std::vector<std::pair<cobble::BucketId, std::string>>{
+                    {0, "b"}, {0, "version"}}));
 }
 
 void VerifyPlanAndSplit(const std::string& config,
@@ -348,9 +369,18 @@ void VerifyReaders(const std::string& config,
 
   auto surviving = [&] {
     auto temporary = cobble::Reader::Open(config, first.id);
-    return temporary.Scan(0, Bytes("a"), Bytes("z"));
+    std::string end = "b";
+    return temporary.Scan(0, std::nullopt, Bytes(end));
   }();
-  COBBLE_CHECK(!Collect(std::move(surviving)).empty());
+  using ScannedKeys = std::vector<std::pair<cobble::BucketId, std::string>>;
+  COBBLE_CHECK((Collect(std::move(surviving)) == ScannedKeys{{0, "a"}}));
+  COBBLE_CHECK((Collect(pinned.Scan(0)) ==
+                ScannedKeys{{0, "a"}, {0, "b"}, {0, "version"}}));
+  COBBLE_CHECK((Collect(pinned.Scan(0, Bytes("b"))) ==
+                ScannedKeys{{0, "b"}, {0, "version"}}));
+  COBBLE_CHECK(Collect(pinned.Scan(0, std::nullopt, Bytes(""))).empty());
+  ExpectError(cobble::ErrorCode::kInput,
+              [&] { (void)pinned.Scan(0, Bytes("b"), Bytes("a")); });
 
   left.Put(0, Bytes("version"), 0, Bytes("new-left"));
   right.Put(2, Bytes("version"), 0, Bytes("new-right"));
@@ -376,7 +406,10 @@ void VerifyReaders(const std::string& config,
 int main() {
   try {
     cobble_test::TempDirectory directory("cobble-cpp-read-surface");
-    const auto config = Config(directory.path() / "database");
+    const auto db_root = directory.path() / "database";
+    const auto config = Config(db_root);
+    COBBLE_CHECK(!cobble::HasCurrentGlobalSnapshot(config));
+    COBBLE_CHECK(!std::filesystem::exists(db_root));
     const auto config_path = directory.path() / "config.json";
     WriteFile(config_path, config);
 
@@ -396,10 +429,26 @@ int main() {
     right.Put(3, Bytes("b"), 0, Bytes("right-3-b"));
 
     const auto snapshots = TakeSnapshots(left, right);
+    const std::array shards = {snapshots.left, snapshots.right};
+    auto incomplete = shards;
+    incomplete[1].ranges = {{3, 3}};
+    ExpectError(cobble::ErrorCode::kInput,
+                [&] { (void)cobble::BuildGlobalSnapshot(4, 12, incomplete); });
+    ExpectError(cobble::ErrorCode::kInput,
+                [&] { (void)cobble::BuildGlobalSnapshot(4, 12, {}); });
+    auto independent = [&] {
+      const auto manifest = cobble::BuildGlobalSnapshot(4, 12, shards);
+      COBBLE_CHECK(manifest.id == 12);
+      return cobble::Reader::Open(config, manifest);
+    }();
+    COBBLE_CHECK(!cobble::HasCurrentGlobalSnapshot(config));
+    COBBLE_CHECK(String(independent.Get(2, Bytes("version")).Column(0)) ==
+                 "old-right");
+
     auto coordinator = cobble::DbCoordinator::OpenFile(config_path.string());
     VerifyCoverageValidation(coordinator, snapshots);
-    const std::array shards = {snapshots.left, snapshots.right};
     const auto first = coordinator.MaterializeGlobalSnapshot(4, 100, shards);
+    COBBLE_CHECK(cobble::HasCurrentGlobalSnapshot(config));
     COBBLE_CHECK(coordinator.GetGlobalSnapshot(first.id).id == first.id);
     COBBLE_CHECK(coordinator.LoadCurrentGlobalSnapshot()->id == first.id);
     COBBLE_CHECK(coordinator.RetainSnapshot(first.id));

@@ -94,16 +94,21 @@ BufferResult Reader::GetColumnInto(BucketId bucket, BytesView key,
   }));
 }
 
-ScanCursor Reader::Scan(BucketId bucket, BytesView start_inclusive,
-                        BytesView end_exclusive, const ScanOptions& options) {
+ScanCursor Reader::Scan(BucketId bucket,
+                        std::optional<BytesView> start_inclusive,
+                        std::optional<BytesView> end_exclusive,
+                        const ScanOptions& options) {
   if (!impl_) {
     throw Error(ErrorCode::kInvalidState, "Reader has been moved from");
   }
   const auto native_options = detail::ToNative(options);
   auto native = detail::Translate([&] {
     return ffi::native_reader_scan(
-        *impl_->native, bucket, detail::RustBytes(start_inclusive),
-        detail::RustBytes(end_exclusive), native_options);
+        *impl_->native, bucket,
+        detail::RustBytes(start_inclusive.value_or(BytesView{})),
+        start_inclusive.has_value(),
+        detail::RustBytes(end_exclusive.value_or(BytesView{})),
+        end_exclusive.has_value(), native_options);
   });
   return ScanCursor(std::make_unique<ScanCursor::Impl>(std::move(native)));
 }
