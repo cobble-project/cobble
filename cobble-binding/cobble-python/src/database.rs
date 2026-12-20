@@ -1,4 +1,4 @@
-use crate::buffer::{InputBytes, copy_single_column};
+use crate::buffer::{InputBytes, WritableBuffer, column_entries, copy_single_column};
 use crate::error::{invalid_state, map_error};
 use crate::metrics::{PyMetricSample, metrics};
 use crate::multi_get::{PyMultiGetResult, extract_keys};
@@ -49,6 +49,21 @@ impl PySingleDb {
 
     fn write_options(options: Option<PyRef<'_, PyWriteOptions>>) -> WriteOptions {
         options.map_or_else(WriteOptions::default, |options| options.inner.clone())
+    }
+
+    fn read_many(
+        &self,
+        py: Python<'_>,
+        keys: &[(u16, InputBytes)],
+        options: Option<PyRef<'_, PyReadOptions>>,
+    ) -> PyResult<PyMultiGetResult> {
+        let db = Arc::clone(&self.db);
+        let options = Self::read_options(options);
+        py.detach(move || {
+            db.multi_get_with_options(keys, &options)
+                .map(PyMultiGetResult::new)
+                .map_err(map_error)
+        })
     }
 }
 
@@ -102,6 +117,71 @@ impl PySingleDb {
             let config = Config::from_path(config_path).map_err(map_error)?;
             SingleDb::resume_with_recovery_mode(config, snapshot_id, recovery_mode.into())
                 .map(Self::from_db)
+                .map_err(map_error)
+        })
+    }
+
+    /// Put (key, value) pairs in one bucket. Errors may leave an applied prefix.
+    #[pyo3(signature = (bucket, column, entries, options=None))]
+    fn put_column_batch(
+        &self,
+        py: Python<'_>,
+        bucket: u16,
+        column: u16,
+        entries: Vec<(InputBytes, InputBytes)>,
+        options: Option<PyRef<'_, PyWriteOptions>>,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        let options = Self::write_options(options);
+        let db = Arc::clone(&self.db);
+        py.detach(|| {
+            db.db()
+                .put_column_batch_with_options(bucket, column, column_entries(&entries), &options)
+                .map_err(map_error)
+        })
+    }
+
+    /// Merge (key, operand) pairs in order in one bucket. Errors may leave an applied prefix.
+    #[pyo3(signature = (bucket, column, entries, options=None))]
+    fn merge_column_batch(
+        &self,
+        py: Python<'_>,
+        bucket: u16,
+        column: u16,
+        entries: Vec<(InputBytes, InputBytes)>,
+        options: Option<PyRef<'_, PyWriteOptions>>,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        let options = Self::write_options(options);
+        let db = Arc::clone(&self.db);
+        py.detach(|| {
+            db.db()
+                .merge_column_batch_with_options(bucket, column, column_entries(&entries), &options)
+                .map_err(map_error)
+        })
+    }
+
+    /// Delete one column for each key in one bucket. Errors may leave an applied prefix.
+    #[pyo3(signature = (bucket, column, keys, options=None))]
+    fn delete_column_batch(
+        &self,
+        py: Python<'_>,
+        bucket: u16,
+        column: u16,
+        keys: Vec<InputBytes>,
+        options: Option<PyRef<'_, PyWriteOptions>>,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        let options = Self::write_options(options);
+        let db = Arc::clone(&self.db);
+        py.detach(|| {
+            db.db()
+                .delete_column_batch_with_options(
+                    bucket,
+                    column,
+                    keys.iter().map(AsRef::as_ref),
+                    &options,
+                )
                 .map_err(map_error)
         })
     }
@@ -194,14 +274,22 @@ impl PySingleDb {
         options: Option<PyRef<'_, PyReadOptions>>,
     ) -> PyResult<PyMultiGetResult> {
         self.ensure_open()?;
+        self.read_many(py, &extract_keys(keys)?, options)
+    }
+
+    #[pyo3(signature = (keys, output, options=None))]
+    fn multi_get_into(
+        &self,
+        py: Python<'_>,
+        keys: &Bound<'_, PyAny>,
+        output: &Bound<'_, PyAny>,
+        options: Option<PyRef<'_, PyReadOptions>>,
+    ) -> PyResult<PyBufferResult> {
+        self.ensure_open()?;
         let keys = extract_keys(keys)?;
-        let db = Arc::clone(&self.db);
-        let options = Self::read_options(options);
-        py.detach(move || {
-            db.multi_get_with_options(&keys, &options)
-                .map(PyMultiGetResult::new)
-                .map_err(map_error)
-        })
+        let mut output = WritableBuffer::extract(output)?;
+        self.read_many(py, &keys, options)?
+            .encode_into(&keys, &mut output)
     }
 
     #[pyo3(signature = (bucket, key, output, options))]

@@ -1,15 +1,15 @@
-use crate::buffer::InputBytes;
+use crate::buffer::{InputBytes, WritableBuffer};
 use crate::error::input_error;
 use crate::row::{PickledColumns, PyOwnedRow};
-use crate::types::PickleReduction;
+use crate::types::{PickleReduction, PyBufferResult};
 use bytes::Bytes;
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyList, PyTuple};
 
 type PickledRows = Vec<PickledColumns>;
 
 pub(crate) fn extract_keys(keys: &Bound<'_, PyAny>) -> PyResult<Vec<(u16, InputBytes)>> {
-    let mut extracted = Vec::new();
+    let mut extracted = Vec::with_capacity(keys.cast::<PyList>().map_or(0, |list| list.len()));
     for item in keys.try_iter()? {
         let item = item?;
         let tuple = item
@@ -35,6 +35,18 @@ pub(crate) struct PyMultiGetResult {
 impl PyMultiGetResult {
     pub(crate) fn new(rows: Vec<Option<Vec<Option<Bytes>>>>) -> Self {
         Self { rows }
+    }
+
+    pub(crate) fn encode_into(
+        &self,
+        keys: &[(u16, InputBytes)],
+        output: &mut WritableBuffer,
+    ) -> PyResult<PyBufferResult> {
+        let rows = keys
+            .iter()
+            .zip(&self.rows)
+            .map(|((bucket, key), columns)| (*bucket, key.as_ref(), columns.as_deref()));
+        output.write_batch(rows, false, false)
     }
 }
 

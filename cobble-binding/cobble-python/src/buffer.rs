@@ -3,6 +3,7 @@ use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyBufferError;
 use pyo3::ffi;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyMemoryView};
 use std::ffi::{c_int, c_void};
 use std::ptr;
@@ -11,8 +12,16 @@ use std::slice;
 use crate::types::{PickleReduction, PyBufferResult, PyBufferStatus};
 
 pub(crate) enum InputBytes {
-    ReadOnly(PyBuffer<u8>),
+    ReadOnly(PyBackedBytes),
     Owned(Vec<u8>),
+}
+
+pub(crate) fn column_entries(
+    entries: &[(InputBytes, InputBytes)],
+) -> impl Iterator<Item = (&[u8], &[u8])> {
+    entries
+        .iter()
+        .map(|(key, value)| (key.as_ref(), value.as_ref()))
 }
 
 pub(crate) struct WritableBuffer {
@@ -31,6 +40,33 @@ impl WritableBuffer {
             ));
         }
         Ok(Self { buffer })
+    }
+
+    pub(crate) fn write_batch<'a>(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = (u16, &'a [u8], Option<&'a [Option<Bytes>]>)> + Clone,
+        end: bool,
+        stopped_at_block_boundary: bool,
+    ) -> PyResult<PyBufferResult> {
+        let count = rows.len();
+        let out = self.as_mut_slice();
+        let required =
+            cobble_binding::ffi::encode_raw_batch(rows, end, stopped_at_block_boundary, out)
+                .map_err(crate::error::input_error)?;
+        if required > out.len() {
+            return Ok(PyBufferResult::new(
+                PyBufferStatus::BufferTooSmall,
+                0,
+                required,
+                count,
+            ));
+        }
+        Ok(PyBufferResult::new(
+            PyBufferStatus::Ok,
+            required,
+            required,
+            count,
+        ))
     }
 
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -73,34 +109,32 @@ pub(crate) fn copy_single_column(
 
 impl InputBytes {
     pub(crate) fn extract(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        // Retain immutable bytes directly. A read-only view may still alias mutable storage.
+        if let Ok(bytes) = value.cast::<PyBytes>() {
+            return Ok(Self::ReadOnly(bytes.clone().into()));
+        }
         let buffer = PyBuffer::<u8>::get(value)?;
         if !buffer.is_c_contiguous() {
             return Err(crate::error::input_error(
                 "byte buffer must be C-contiguous",
             ));
         }
-        // Only Python `bytes` has an immutable backing allocation. A read-only
-        // memoryview can still reference a mutable bytearray which another
-        // Python thread may modify while a native operation has detached.
-        if value.cast::<PyBytes>().is_ok() {
-            Ok(Self::ReadOnly(buffer))
-        } else {
-            Ok(Self::Owned(buffer.to_vec(value.py())?))
-        }
+        Ok(Self::Owned(buffer.to_vec(value.py())?))
+    }
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for InputBytes {
+    type Error = PyErr;
+
+    fn extract(value: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        Self::extract(&value)
     }
 }
 
 impl AsRef<[u8]> for InputBytes {
     fn as_ref(&self) -> &[u8] {
         match self {
-            Self::ReadOnly(buffer) => {
-                if buffer.len_bytes() == 0 {
-                    return &[];
-                }
-                // SAFETY: extraction accepts only C-contiguous u8 buffers. A
-                // read-only PyBuffer pins its exporter until this owner drops.
-                unsafe { slice::from_raw_parts(buffer.buf_ptr().cast::<u8>(), buffer.len_bytes()) }
-            }
+            Self::ReadOnly(bytes) => bytes.as_ref(),
             Self::Owned(bytes) => bytes,
         }
     }
@@ -232,6 +266,11 @@ mod tests {
         Python::attach(|py| {
             let immutable = PyBytes::new(py, b"immutable").into_any();
             let input = InputBytes::extract(&immutable).expect("bytes input");
+            assert_eq!(
+                input.as_ref().as_ptr(),
+                immutable.cast::<PyBytes>().unwrap().as_bytes().as_ptr()
+            );
+            drop(immutable);
             assert!(matches!(input, InputBytes::ReadOnly(_)));
             assert_eq!(input.as_ref(), b"immutable");
 

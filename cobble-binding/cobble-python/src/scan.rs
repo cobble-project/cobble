@@ -1,5 +1,4 @@
 use crate::buffer::{InputBytes, OwnedBytes, WritableBuffer};
-use crate::encoding::prepare_batch;
 use crate::error::{input_error, invalid_state, map_error};
 use crate::types::{PickleReduction, PyBufferResult, PyBufferStatus};
 use bytes::Bytes;
@@ -21,10 +20,10 @@ pub(crate) fn scan_bounds(
     Ok((start, end))
 }
 
-pub(crate) struct BatchRow {
-    pub(crate) bucket: u16,
-    pub(crate) key: Bytes,
-    pub(crate) columns: Vec<Option<Bytes>>,
+struct BatchRow {
+    bucket: u16,
+    key: Bytes,
+    columns: Vec<Option<Bytes>>,
 }
 
 type PickledRow = (u16, Vec<u8>, Vec<Option<Vec<u8>>>);
@@ -103,10 +102,10 @@ impl PyScanRow {
 }
 
 #[pyclass(name = "OwnedBatch", module = "pycobble._native", frozen)]
-pub(crate) struct PyOwnedBatch {
-    pub(crate) rows: Vec<BatchRow>,
-    pub(crate) end: bool,
-    pub(crate) stopped_at_block_boundary: bool,
+struct PyOwnedBatch {
+    rows: Vec<BatchRow>,
+    end: bool,
+    stopped_at_block_boundary: bool,
 }
 
 #[pymethods]
@@ -360,25 +359,15 @@ impl PyScanCursor {
             state.pending_batch = None;
             return Ok(PyBufferResult::new(status, 0, 0, 0));
         }
-        let prepared = prepare_batch(batch)?;
-        let required = prepared.required_len();
-        if output.as_mut_slice().len() < required {
-            return Ok(PyBufferResult::new(
-                PyBufferStatus::BufferTooSmall,
-                0,
-                required,
-                batch.rows.len(),
-            ));
+        let rows = batch
+            .rows
+            .iter()
+            .map(|row| (row.bucket, row.key.as_ref(), Some(row.columns.as_slice())));
+        let result = output.write_batch(rows, batch.end, batch.stopped_at_block_boundary)?;
+        if result.status == PyBufferStatus::Ok {
+            state.pending_batch = None;
         }
-        prepared.encode_into(output.as_mut_slice());
-        let row_count = batch.rows.len();
-        state.pending_batch = None;
-        Ok(PyBufferResult::new(
-            PyBufferStatus::Ok,
-            required,
-            required,
-            row_count,
-        ))
+        Ok(result)
     }
 
     fn resume_after_block_boundary(&mut self) -> PyResult<()> {

@@ -2,7 +2,6 @@ mod buffer;
 mod coordinator;
 mod database;
 mod distributed_scan;
-mod encoding;
 mod error;
 mod metrics;
 mod multi_get;

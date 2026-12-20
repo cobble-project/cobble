@@ -1,4 +1,4 @@
-use crate::buffer::{InputBytes, copy_single_column};
+use crate::buffer::{InputBytes, WritableBuffer, copy_single_column};
 use crate::error::{input_error, map_error};
 use crate::metrics::{PyMetricSample, metrics};
 use crate::multi_get::{PyMultiGetResult, extract_keys};
@@ -28,6 +28,21 @@ impl PyReadOnlyDb {
 
     fn read_options(options: Option<PyRef<'_, PyReadOptions>>) -> ReadOptions {
         options.map_or_else(ReadOptions::default, |options| options.inner.clone())
+    }
+
+    fn read_many(
+        &self,
+        py: Python<'_>,
+        keys: &[(u16, InputBytes)],
+        options: Option<PyRef<'_, PyReadOptions>>,
+    ) -> PyResult<PyMultiGetResult> {
+        let db = Arc::clone(&self.db);
+        let options = Self::read_options(options);
+        py.detach(move || {
+            db.multi_get_with_options(keys, &options)
+                .map(PyMultiGetResult::new)
+                .map_err(map_error)
+        })
     }
 }
 
@@ -133,14 +148,21 @@ impl PyReadOnlyDb {
         keys: &Bound<'_, PyAny>,
         options: Option<PyRef<'_, PyReadOptions>>,
     ) -> PyResult<PyMultiGetResult> {
+        self.read_many(py, &extract_keys(keys)?, options)
+    }
+
+    #[pyo3(signature = (keys, output, options=None))]
+    fn multi_get_into(
+        &self,
+        py: Python<'_>,
+        keys: &Bound<'_, PyAny>,
+        output: &Bound<'_, PyAny>,
+        options: Option<PyRef<'_, PyReadOptions>>,
+    ) -> PyResult<PyBufferResult> {
         let keys = extract_keys(keys)?;
-        let db = Arc::clone(&self.db);
-        let options = Self::read_options(options);
-        py.detach(move || {
-            db.multi_get_with_options(&keys, &options)
-                .map(PyMultiGetResult::new)
-                .map_err(map_error)
-        })
+        let mut output = WritableBuffer::extract(output)?;
+        self.read_many(py, &keys, options)?
+            .encode_into(&keys, &mut output)
     }
 
     fn get_column_into(

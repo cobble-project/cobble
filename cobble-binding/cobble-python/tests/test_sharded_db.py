@@ -76,7 +76,10 @@ def test_sharded_snapshot_exact_latest_restore_and_switch(tmp_path: Path) -> Non
     assert snapshot.db_id == source_id
     assert db.get_shard_snapshot(snapshot.snapshot_id).manifest_path == snapshot.manifest_path
     assert db.retain_snapshot(snapshot.snapshot_id)
-    db.put(0, b"wal-tail", 0, b"latest")
+    options = pycobble.WriteOptions(await_durable=True)
+    db.put_column_batch(0, 0, [(b"wal-tail", b"lat"), (b"remove", b"x")], options)
+    db.merge_column_batch(0, 0, [(b"wal-tail", b"est")], options)
+    db.delete_column_batch(0, 0, [b"remove"], options)
     db.close()
 
     exact = pycobble.Db.resume_from_snapshot(cfg, snapshot.snapshot_id, source_id)
@@ -86,7 +89,11 @@ def test_sharded_snapshot_exact_latest_restore_and_switch(tmp_path: Path) -> Non
 
     latest = pycobble.Db.resume(cfg, source_id)
     assert bytes(latest.get(0, b"wal-tail").column(0)) == b"latest"
+    assert not latest.get(0, b"remove")
+    output = bytearray(256)
+    assert latest.multi_get_into([(0, b"wal-tail")], output).row_count == 1
     latest.close()
+    assert b"latest" in output
 
     restored = pycobble.Db.restore_new_from_manifest(cfg, snapshot.manifest_path, storage_mode=pycobble.ImportStorageMode.REFERENCE_PERSISTENT)
     assert restored.id != source_id

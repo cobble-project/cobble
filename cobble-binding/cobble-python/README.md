@@ -42,10 +42,17 @@ view = value.view()
 assert view.readonly
 ```
 
-For reusable caller-owned memory, `get_column_into`, `next_batch_into`, and the
+For one bucket and column, use `put_column_batch(bucket, column, entries)`,
+`merge_column_batch(bucket, column, entries)` with ordered `(key, value)` pairs,
+or `delete_column_batch(bucket, column, keys)`. A failure can leave earlier writes
+applied. Use `WriteBatch` if the writes must be atomic.
+
+For reusable caller-owned memory, `get_column_into`, `multi_get_into`, `next_batch_into`, and the
 structured `get_into`, `multi_get_into`, `next_batch_into`, and priority-queue `*into`
 methods return a `BufferResult`. `BufferStatus.BUFFER_TOO_SMALL` reports the required
-size and leaves the output unchanged, so the same operation can be retried.
+size and leaves the output unchanged. Raw `multi_get_into(keys, output)` returns
+one [CBRB](../cobble-cpp/ROW_BATCH_FORMAT.md) row per key in input order.
+Retrying a multi-get performs a new read.
 
 ## Structured API
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import json
+import struct
 from pathlib import Path
 
 import pycobble
@@ -104,9 +105,19 @@ def test_write_batch_is_reusable_after_success(tmp_path: Path) -> None:
         assert bytes(db.get(0, b"reused").column(0)) == b"value"
 
 
-def test_multi_get_preserves_order_duplicates_and_missing(tmp_path: Path) -> None:
-    with pycobble.SingleDb.open(config(tmp_path / "multi")) as db:
-        db.put(0, b"same", 0, b"zero")
+@pytest.mark.parametrize("db_type", [pycobble.SingleDb, pycobble.Db])
+def test_multi_get_preserves_order_duplicates_and_missing(tmp_path: Path, db_type) -> None:
+    with db_type.open(config(tmp_path / "multi")) as db:
+        source = bytearray(b"ze")
+        db.put_column_batch(0, 0, [(b"same", memoryview(source).toreadonly()), (b"gone", b"x")])
+        source.clear()
+        db.merge_column_batch(0, 0, [(b"same", b"r"), (b"same", b"o")])
+        db.put_column_batch(0, 1, [(b"same", b"")])
+        db.delete_column_batch(0, 0, [bytearray(b"gone")])
+        assert not db.get(0, b"gone")
+        with pytest.raises(pycobble.InputError):
+            db.put_column_batch(0, 0, [(b"untouched", b"x"), (b"bad", memoryview(b"abc")[::2])])
+        assert not db.get(0, b"untouched")
         db.put(1, b"same", 0, b"one")
         db.put(0, b"", 0, b"empty")
 
@@ -125,6 +136,30 @@ def test_multi_get_preserves_order_duplicates_and_missing(tmp_path: Path) -> Non
         assert bytes(rows.row(2).column(0)) == b"one"
         assert bytes(rows.row(3).column(0)) == b"empty"
         assert not rows.row(4)
+
+        # CBRB keeps one row per key. A miss, a null column and empty bytes differ.
+        keys = [(0, b"same"), (3, b"x"), (1, b"same"), (0, b"same")]
+        projection = pycobble.ReadOptions(columns=[1, 0])
+        short = bytearray(b"short")
+        result = db.multi_get_into(keys, short, projection)
+        assert result.status == pycobble.BufferStatus.BUFFER_TOO_SMALL
+        assert short == b"short" and result.bytes_written == 0
+        out = bytearray(result.bytes_required)
+        result = db.multi_get_into(keys, memoryview(out), projection)
+        assert result.row_count == len(keys) and result.bytes_written == len(out)
+        hit = struct.pack("<HHII4sQQ4s", 0, 0, 4, 2, b"same", 0, 4, b"zero")
+        miss = struct.pack("<HHII1s", 3, 1, 1, 0, b"x")
+        null = struct.pack("<HHII4sQQ3s", 1, 0, 4, 2, b"same", 2**64 - 1, 3, b"one")
+        assert out == struct.pack("<4sHHIIQ", b"CBRB", 1, 24, 0, 4, len(out)) + hit + miss + null + hit
+        assert db.multi_get_into([], bytearray(24)).bytes_written == 24
+        with pytest.raises(BufferError):
+            db.multi_get_into(keys, memoryview(b"readonly"))
+
+    for read, args in ((db.multi_get, ()), (db.multi_get_into, (memoryview(b"readonly"),))):
+        pending = iter([(0, b"same")])
+        with pytest.raises(pycobble.InternalStateError):
+            read(pending, *args)
+        assert next(pending) == (0, b"same")
 
 
 def test_caller_buffers_retry_without_mutation_or_advancement(tmp_path: Path) -> None:

@@ -263,6 +263,12 @@ def test_coordinator_reader_read_only_and_distributed_scan(tmp_path: Path) -> No
     offline = pycobble.build_global_snapshot(4, 99, [loaded_left, loaded_right])
     reader = pycobble.Reader.open_from_global_snapshot(cfg, offline)
     assert reader.configured_snapshot_id == 99
+    fixed = pycobble.ReadOnlyDb.open_from_shard_snapshot(cfg, offline.shards[0])
+    keys = [(0, b"beta"), (1, b"missing")]
+    routed, local = bytearray(256), bytearray(256)
+    assert reader.multi_get_into(keys, routed).row_count == 2
+    assert fixed.multi_get_into(keys, local).row_count == 2
+    assert routed == local and b"old-0-b" in local
     assert not pycobble.has_current_global_snapshot(cfg)
     assert not (root / "snapshot" / "SNAPSHOT-99").exists()
     assert collect(reader.scan(2, end=b"beta")) == [(2, b"alpha", b"old-2-a")]
