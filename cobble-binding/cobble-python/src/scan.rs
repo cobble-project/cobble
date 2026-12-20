@@ -1,4 +1,4 @@
-use crate::buffer::{OwnedBytes, WritableBuffer};
+use crate::buffer::{InputBytes, OwnedBytes, WritableBuffer};
 use crate::encoding::prepare_batch;
 use crate::error::{input_error, invalid_state, map_error};
 use crate::types::{PickleReduction, PyBufferResult, PyBufferStatus};
@@ -6,6 +6,20 @@ use bytes::Bytes;
 use cobble_binding::{Db, DbIterator, ReadOnlyDb, ScanSplitScanner, SingleDb};
 use pyo3::prelude::*;
 use std::sync::Arc;
+
+pub(crate) fn scan_bounds(
+    start: Option<&Bound<'_, PyAny>>,
+    end: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(Option<InputBytes>, Option<InputBytes>)> {
+    let start = start.map(InputBytes::extract).transpose()?;
+    let end = end.map(InputBytes::extract).transpose()?;
+    if let (Some(start), Some(end)) = (&start, &end)
+        && start.as_ref() > end.as_ref()
+    {
+        return Err(input_error("scan start must not exceed end"));
+    }
+    Ok((start, end))
+}
 
 pub(crate) struct BatchRow {
     pub(crate) bucket: u16,

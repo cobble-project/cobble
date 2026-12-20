@@ -4,8 +4,9 @@ use super::types::{
     PyStructuredSchema, schema,
 };
 use crate::buffer::{InputBytes, WritableBuffer};
-use crate::error::{input_error, invalid_state, map_error};
+use crate::error::{invalid_state, map_error};
 use crate::multi_get::extract_keys;
+use crate::scan::scan_bounds;
 use crate::snapshot::{PyGlobalSnapshot, global_snapshot, snapshot};
 use crate::types::{PyBufferResult, PyReaderMode};
 use cobble_binding::structured::{StructuredReader, StructuredReaderBuilder};
@@ -199,28 +200,25 @@ impl PyStructuredReader {
         encode_multi_get_into(&keys, &rows, output.as_mut_slice())
     }
 
-    #[pyo3(signature = (bucket, start, end, options=None))]
+    #[pyo3(signature = (bucket, start=None, end=None, options=None))]
     fn scan(
         &mut self,
         bucket: u16,
-        start: &Bound<'_, PyAny>,
-        end: &Bound<'_, PyAny>,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
         options: Option<PyRef<'_, PyStructuredScanOptions>>,
     ) -> PyResult<PyStructuredScanCursor> {
-        let start = InputBytes::extract(start)?;
-        let end = InputBytes::extract(end)?;
-        if start.as_ref() > end.as_ref() {
-            return Err(input_error("reader scan start must not exceed end"));
-        }
-        let options = options.map(|value| value.inner.clone());
-        let iterator = match options {
-            Some(ref options) => {
-                self.reader
-                    .scan_with_options(bucket, start.as_ref()..end.as_ref(), options)
-            }
-            None => self.reader.scan(bucket, start.as_ref()..end.as_ref()),
-        }
-        .map_err(map_error)?;
+        let (start, end) = scan_bounds(start, end)?;
+        let options = options.map_or_else(Default::default, |options| options.inner.clone());
+        let iterator = self
+            .reader
+            .scan_with_options_bounds(
+                bucket,
+                start.as_ref().map(AsRef::as_ref),
+                end.as_ref().map(AsRef::as_ref),
+                &options,
+            )
+            .map_err(map_error)?;
         Ok(PyStructuredScanCursor::new_reader(bucket, iterator))
     }
 

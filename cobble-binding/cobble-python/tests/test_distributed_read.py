@@ -157,6 +157,12 @@ def test_exported_global_snapshot_survives_source_deletion(
     assert [s.id for s in coordinator.list_global_snapshots()] == [7, 9]
     shutil.rmtree(source)
     reader_config = config(destination)
+    for shard in global_snapshot.shards:
+        by_path = pycobble.ReadOnlyDb.open_from_manifest(reader_config, shard.manifest_path)
+        by_ref = pycobble.ReadOnlyDb.open_from_shard_snapshot(reader_config, shard)
+        assert by_path.id == by_ref.id == shard.db_id
+        bucket = shard.ranges[0].start_inclusive
+        assert collect(by_path.scan(bucket)) == collect(by_ref.scan(bucket))
     for reader in (
         pycobble.Reader.open_current(reader_config),
         pycobble.Reader.open(reader_config, 0),
@@ -249,6 +255,27 @@ def test_coordinator_reader_read_only_and_distributed_scan(tmp_path: Path) -> No
     assert left.retain_snapshot(left_snapshot.snapshot_id)
     assert right.retain_snapshot(right_snapshot.snapshot_id)
 
+    assert not pycobble.has_current_global_snapshot(cfg)
+    with pytest.raises(pycobble.InputError):
+        pycobble.build_global_snapshot(4, 99, [loaded_left])
+    with pytest.raises(pycobble.InputError):
+        pycobble.build_global_snapshot(4, 99, [loaded_left, loaded_left])
+    offline = pycobble.build_global_snapshot(4, 99, [loaded_left, loaded_right])
+    reader = pycobble.Reader.open_from_global_snapshot(cfg, offline)
+    assert reader.configured_snapshot_id == 99
+    assert not pycobble.has_current_global_snapshot(cfg)
+    assert not (root / "snapshot" / "SNAPSHOT-99").exists()
+    assert collect(reader.scan(2, end=b"beta")) == [(2, b"alpha", b"old-2-a")]
+    assert not collect(reader.scan(2, end=b""))
+    with pytest.raises(pycobble.InputError):
+        reader.scan(0, b"z", b"a")
+    start = bytearray(b"beta")
+    cursor = reader.scan(0, start=memoryview(start))
+    start.clear()
+    del reader, offline
+    gc.collect()
+    assert collect(cursor) == [(0, b"beta", b"old-0-b")]
+
     coordinator = pycobble.DbCoordinator.open(cfg)
     with pytest.raises(pycobble.InputError):
         coordinator.materialize_global_snapshot(4, 99, [left_snapshot])
@@ -258,6 +285,7 @@ def test_coordinator_reader_read_only_and_distributed_scan(tmp_path: Path) -> No
     assert all(shard.schema_id is None for shard in first.shards)
     with pytest.raises(pycobble.InputError, match="schema metadata is required"):
         coordinator.materialize_global_snapshot(4, 99, first.shards)
+    assert pycobble.has_current_global_snapshot(cfg)
     assert coordinator.get_global_snapshot(100).id == 100
     assert coordinator.load_current_global_snapshot().id == 100
     global_manifest_path = root / "snapshot" / "SNAPSHOT-100"
@@ -310,6 +338,7 @@ def test_coordinator_reader_read_only_and_distributed_scan(tmp_path: Path) -> No
     current = pycobble.Reader.open_current(cfg)
     assert pinned.mode == pycobble.ReaderMode.SNAPSHOT
     assert pinned.configured_snapshot_id == first.id
+    assert len(collect(pinned.scan(0))) == 2
     assert current.mode == pycobble.ReaderMode.CURRENT
     assert current.configured_snapshot_id is None
     assert bytes(pinned.get(2, b"alpha").column(0)) == b"old-2-a"

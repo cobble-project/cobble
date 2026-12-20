@@ -3,7 +3,7 @@ use crate::snapshot::{
     PyGlobalSnapshot, PyShardSnapshot, global_snapshot, shard_snapshot_metadata, snapshot,
 };
 use cobble_binding::{
-    Config, CoordinatorConfig, DbCoordinator, ShardSnapshotMetadata, VolumeDescriptor,
+    Config, CoordinatorConfig, DbCoordinator, GlobalSnapshotManifest, VolumeDescriptor,
 };
 use pyo3::prelude::*;
 use std::path::PathBuf;
@@ -20,36 +20,40 @@ impl PyDbCoordinator {
             .map(|coordinator| Self { coordinator })
             .map_err(map_error)
     }
+}
 
-    fn validate_coverage(total_buckets: u32, shards: &[ShardSnapshotMetadata]) -> PyResult<()> {
-        if total_buckets == 0 || total_buckets > u32::from(u16::MAX) + 1 {
-            return Err(input_error("total_buckets must be in range 1..=65536"));
-        }
-        if shards.is_empty() {
-            return Err(input_error("shard snapshots must not be empty"));
-        }
-        let mut covered = vec![false; total_buckets as usize];
-        for shard in shards {
-            for range in &shard.ranges {
-                if u32::from(*range.end()) >= total_buckets {
-                    return Err(input_error("shard range exceeds total_buckets"));
-                }
-                for bucket in range.clone() {
-                    let slot = &mut covered[usize::from(bucket)];
-                    if *slot {
-                        return Err(input_error("shard ranges overlap"));
-                    }
-                    *slot = true;
-                }
-            }
-        }
-        if covered.iter().any(|covered| !covered) {
-            return Err(input_error(
-                "shard ranges must cover every bucket exactly once",
-            ));
-        }
-        Ok(())
-    }
+/// Check for CURRENT without opening a coordinator or reading the global manifest.
+#[pyfunction]
+fn has_current_global_snapshot(py: Python<'_>, config_json: String) -> PyResult<bool> {
+    py.detach(move || {
+        opendal::install_default();
+        let config = Config::from_json_str(&config_json).map_err(map_error)?;
+        DbCoordinator::has_current_global_snapshot(&config).map_err(map_error)
+    })
+}
+
+/// Assemble a complete global snapshot in memory without publishing it.
+#[pyfunction]
+fn build_global_snapshot(
+    py: Python<'_>,
+    total_buckets: u32,
+    snapshot_id: u64,
+    shards: Vec<PyShardSnapshot>,
+) -> PyResult<PyGlobalSnapshot> {
+    py.detach(move || build_manifest(total_buckets, snapshot_id, shards).map(snapshot))
+}
+
+fn build_manifest(
+    total_buckets: u32,
+    snapshot_id: u64,
+    shards: Vec<PyShardSnapshot>,
+) -> PyResult<GlobalSnapshotManifest> {
+    let shards = shards
+        .into_iter()
+        .map(shard_snapshot_metadata)
+        .collect::<PyResult<Vec<_>>>()?;
+    cobble_binding::ffi::validate_shard_coverage(total_buckets, &shards).map_err(input_error)?;
+    DbCoordinator::build_global_snapshot(total_buckets, shards, snapshot_id).map_err(map_error)
 }
 
 #[pymethods]
@@ -73,16 +77,8 @@ impl PyDbCoordinator {
         snapshot_id: u64,
         shards: Vec<PyShardSnapshot>,
     ) -> PyResult<PyGlobalSnapshot> {
-        let shards = shards
-            .into_iter()
-            .map(shard_snapshot_metadata)
-            .collect::<PyResult<Vec<_>>>()?;
-        Self::validate_coverage(total_buckets, &shards)?;
         py.detach(|| {
-            let global = self
-                .coordinator
-                .take_global_snapshot_with_id(total_buckets, shards, snapshot_id)
-                .map_err(map_error)?;
+            let global = build_manifest(total_buckets, snapshot_id, shards)?;
             self.coordinator
                 .materialize_global_snapshot(&global)
                 .map_err(map_error)?;
@@ -167,5 +163,7 @@ impl PyDbCoordinator {
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(has_current_global_snapshot, module)?)?;
+    module.add_function(wrap_pyfunction!(build_global_snapshot, module)?)?;
     module.add_class::<PyDbCoordinator>()
 }

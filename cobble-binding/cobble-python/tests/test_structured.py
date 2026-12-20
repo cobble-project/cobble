@@ -55,6 +55,18 @@ def test_structured_db_exports_with_shared_handle(tmp_path: Path) -> None:
         global_snapshot, json.dumps({"base_dir": destination.as_uri(), "kinds": ["snapshot"]})
     )
     shutil.rmtree(source)
+    by_path = pycobble.StructuredReadOnlyDb.open_from_manifest(
+        config(destination), exported.manifest_path, db_id=exported.db_id
+    )
+    by_ref = pycobble.StructuredReadOnlyDb.open_from_shard_snapshot(
+        config(destination), global_snapshot.shards[0]
+    )
+    assert bytes(by_path.get(0, b"key").bytes(0)) == b"value"
+    cursor = by_ref.scan(0, start=b"new-key")
+    del by_ref, exported, global_snapshot
+    gc.collect()
+    assert bytes(cursor.next_batch(1).row(0).value.bytes(0)) == b"new-value"
+    cursor.close()
     reader = pycobble.StructuredReader.open(config(destination), 0)
     assert bytes(reader.get(0, b"key").bytes(0)) == b"value"
     assert bytes(reader.get(0, b"new-key").bytes(0)) == b"new-value"
@@ -505,9 +517,9 @@ def test_structured_snapshot_readers(tmp_path: Path) -> None:
         ]
     del reader
 
-    old_scan = current.scan(0, b"a", b"z")
-    fixed_scan = pinned.scan(0, b"a", b"z", pycobble.StructuredScanOptions(columns=[2, 0]))
-    read_only_scan = read_only.scan(0, b"a", b"z")
+    old_scan = current.scan(0)
+    fixed_scan = pinned.scan(0, end=b"z", options=pycobble.StructuredScanOptions(columns=[2, 0]))
+    read_only_scan = read_only.scan(0)
     with pytest.raises(pycobble.InputError):
         read_only.scan(0, b"z", b"a")
     del read_only

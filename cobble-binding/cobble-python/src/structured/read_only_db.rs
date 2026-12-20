@@ -4,11 +4,13 @@ use super::types::{
     PyStructuredSchema, schema,
 };
 use crate::buffer::{InputBytes, WritableBuffer};
-use crate::error::{input_error, map_error};
+use crate::error::map_error;
 use crate::multi_get::extract_keys;
+use crate::scan::scan_bounds;
+use crate::snapshot::{PyShardSnapshot, shard_snapshot_reference};
 use crate::types::PyBufferResult;
 use cobble_binding::Config;
-use cobble_binding::structured::StructuredReadOnlyDb;
+use cobble_binding::structured::{StructuredReadOnlyDb, StructuredReadOnlyDbBuilder};
 use pyo3::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -58,6 +60,44 @@ impl PyStructuredReadOnlyDb {
                 snapshot_id,
                 db_id,
             )
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (config_json, manifest_path, *, db_id=None))]
+    fn open_from_manifest(
+        py: Python<'_>,
+        config_json: String,
+        manifest_path: String,
+        db_id: Option<String>,
+    ) -> PyResult<Self> {
+        py.detach(move || {
+            opendal::install_default();
+            let config = Config::from_json_str(&config_json).map_err(map_error)?;
+            let mut builder = StructuredReadOnlyDbBuilder::new(config);
+            if let Some(id) = db_id {
+                builder = builder.db_id(id);
+            }
+            let db = builder
+                .open_with_manifest_path(manifest_path)
+                .map_err(map_error)?;
+            Ok(Self { db: Arc::new(db) })
+        })
+    }
+
+    #[staticmethod]
+    fn open_from_shard_snapshot(
+        py: Python<'_>,
+        config_json: String,
+        shard: PyShardSnapshot,
+    ) -> PyResult<Self> {
+        py.detach(move || {
+            opendal::install_default();
+            let config = Config::from_json_str(&config_json).map_err(map_error)?;
+            let db = StructuredReadOnlyDbBuilder::new(config)
+                .open_shard_snapshot(&shard_snapshot_reference(shard)?)
+                .map_err(map_error)?;
+            Ok(Self { db: Arc::new(db) })
         })
     }
 
@@ -157,29 +197,30 @@ impl PyStructuredReadOnlyDb {
         encode_multi_get_into(&keys, &rows, output.as_mut_slice())
     }
 
-    #[pyo3(signature = (bucket, start, end, options=None))]
+    #[pyo3(signature = (bucket, start=None, end=None, options=None))]
     fn scan(
         &self,
         bucket: u16,
-        start: &Bound<'_, PyAny>,
-        end: &Bound<'_, PyAny>,
+        start: Option<&Bound<'_, PyAny>>,
+        end: Option<&Bound<'_, PyAny>>,
         options: Option<PyRef<'_, PyStructuredScanOptions>>,
     ) -> PyResult<PyStructuredScanCursor> {
-        let start = InputBytes::extract(start)?;
-        let end = InputBytes::extract(end)?;
-        if start.as_ref() > end.as_ref() {
-            return Err(input_error("read-only scan start must not exceed end"));
-        }
-        let options = options.map(|value| value.inner.clone());
-        let db = Arc::clone(&self.db);
-        let iterator = match options {
-            Some(ref options) => {
-                db.scan_with_options(bucket, start.as_ref()..end.as_ref(), options)
-            }
-            None => db.scan(bucket, start.as_ref()..end.as_ref()),
-        }
-        .map_err(map_error)?;
-        Ok(PyStructuredScanCursor::new_read_only(bucket, iterator, db))
+        let (start, end) = scan_bounds(start, end)?;
+        let options = options.map_or_else(Default::default, |options| options.inner.clone());
+        let iterator = self
+            .db
+            .scan_with_options_bounds(
+                bucket,
+                start.as_ref().map(AsRef::as_ref),
+                end.as_ref().map(AsRef::as_ref),
+                &options,
+            )
+            .map_err(map_error)?;
+        Ok(PyStructuredScanCursor::new_read_only(
+            bucket,
+            iterator,
+            Arc::clone(&self.db),
+        ))
     }
 
     fn current_schema(&self) -> PyStructuredSchema {

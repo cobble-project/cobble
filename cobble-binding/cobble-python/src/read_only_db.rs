@@ -6,8 +6,9 @@ use crate::options::{PyReadOptions, PyScanOptions};
 use crate::row::PyOwnedRow;
 use crate::scan::PyScanCursor;
 use crate::schema::{PySchema, schema};
+use crate::snapshot::{PyShardSnapshot, shard_snapshot_reference};
 use crate::types::PyBufferResult;
-use cobble_binding::{Config, ReadOnlyDb, ReadOptions};
+use cobble_binding::{Config, ReadOnlyDb, ReadOnlyDbBuilder, ReadOptions};
 use pyo3::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -61,6 +62,44 @@ impl PyReadOnlyDb {
                 snapshot_id,
                 db_id,
             )
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (config_json, manifest_path, *, db_id=None))]
+    fn open_from_manifest(
+        py: Python<'_>,
+        config_json: String,
+        manifest_path: String,
+        db_id: Option<String>,
+    ) -> PyResult<Self> {
+        py.detach(move || {
+            opendal::install_default();
+            let config = Config::from_json_str(&config_json).map_err(map_error)?;
+            let mut builder = ReadOnlyDbBuilder::new(config);
+            if let Some(id) = db_id {
+                builder = builder.db_id(id);
+            }
+            let db = builder
+                .open_with_manifest_path(manifest_path)
+                .map_err(map_error)?;
+            Ok(Self { db: Arc::new(db) })
+        })
+    }
+
+    #[staticmethod]
+    fn open_from_shard_snapshot(
+        py: Python<'_>,
+        config_json: String,
+        shard: PyShardSnapshot,
+    ) -> PyResult<Self> {
+        py.detach(move || {
+            opendal::install_default();
+            let config = Config::from_json_str(&config_json).map_err(map_error)?;
+            let db = ReadOnlyDbBuilder::new(config)
+                .open_shard_snapshot(&shard_snapshot_reference(shard)?)
+                .map_err(map_error)?;
+            Ok(Self { db: Arc::new(db) })
         })
     }
 

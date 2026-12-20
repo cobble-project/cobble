@@ -653,12 +653,15 @@ fn native_families(values: Vec<PyColumnFamilyId>) -> PyResult<BTreeMap<String, u
     Ok(by_name)
 }
 
-pub(crate) fn shard_snapshot_metadata(value: PyShardSnapshot) -> PyResult<ShardSnapshotMetadata> {
-    let reference = shard_snapshot_reference(value.clone())?;
-    let (schema_id, schema_families) = match (value.schema_id, value.schema_column_families) {
+pub(crate) fn shard_snapshot_metadata(
+    mut value: PyShardSnapshot,
+) -> PyResult<ShardSnapshotMetadata> {
+    let (schema_id, schema_families) = match (value.schema_id, value.schema_column_families.take())
+    {
         (Some(schema_id), Some(families)) => (schema_id, families),
         _ => return Err(input_error("shard snapshot schema metadata is required")),
     };
+    let reference = shard_snapshot_reference(value)?;
     let mut column_families = BTreeMap::new();
     for family in schema_families {
         if family.name.is_empty() {
