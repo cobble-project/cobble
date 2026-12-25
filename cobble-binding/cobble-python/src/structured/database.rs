@@ -14,8 +14,8 @@ use crate::snapshot::{
     PyPendingSnapshot, PyShardSnapshot, shard_metadata, snapshot,
 };
 use crate::types::{
-    PickleReduction, PyBufferResult, PyBufferStatus, PyImportStorageMode, PyMemtableType,
-    PyRecoveryMode,
+    PickleReduction, PyBufferResult, PyBufferStatus, PyImportStorageMode, PyMemoryUsage,
+    PyMemtableType, PyRecoveryMode, owns_db_exclusively, reconfiguration_budget,
 };
 use cobble_binding::structured::ffi as ds_ffi;
 use cobble_binding::structured::{
@@ -839,12 +839,33 @@ impl PyStructuredSingleDb {
                 .map_err(map_error)
         })
     }
+    /// Pause reads and writes and release scans, schema builders, and priority queues first.
+    /// Shrinking the memtable budget reclaims buffers asynchronously.
+    fn reconfigure_memory(
+        &self,
+        py: Python<'_>,
+        block_cache_size_bytes: u64,
+        memtable_buffer_count: usize,
+    ) -> PyResult<()> {
+        let budget = reconfiguration_budget(
+            &self.db,
+            Some(&self.active_builders),
+            block_cache_size_bytes,
+            memtable_buffer_count,
+        )?;
+        let db = Arc::clone(&self.db);
+        py.detach(move || db.reconfigure_memory(budget).map_err(map_error))
+    }
+    fn memory_usage(&self, py: Python<'_>) -> PyMemoryUsage {
+        let db = Arc::clone(&self.db);
+        py.detach(move || db.memory_usage().into())
+    }
     fn load_readonly_files_to_primary(&self, py: Python<'_>) -> PyResult<usize> {
         let db = Arc::clone(&self.db);
         py.detach(move || db.load_readonly_files_to_primary().map_err(map_error))
     }
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        if Arc::strong_count(&self.db) != 1 || self.active_builders.load(Ordering::Acquire) != 0 {
+        if !owns_db_exclusively(&self.db, Some(&self.active_builders)) {
             return Err(invalid_state(
                 "release all structured cursors, builders, and priority queues before closing",
             ));
@@ -1622,12 +1643,33 @@ impl PyStructuredDb {
                 .map_err(map_error)
         })
     }
+    /// Pause reads and writes and release scans, schema builders, and priority queues first.
+    /// Shrinking the memtable budget reclaims buffers asynchronously.
+    fn reconfigure_memory(
+        &self,
+        py: Python<'_>,
+        block_cache_size_bytes: u64,
+        memtable_buffer_count: usize,
+    ) -> PyResult<()> {
+        let budget = reconfiguration_budget(
+            &self.db,
+            Some(&self.active_builders),
+            block_cache_size_bytes,
+            memtable_buffer_count,
+        )?;
+        let db = Arc::clone(&self.db);
+        py.detach(move || db.reconfigure_memory(budget).map_err(map_error))
+    }
+    fn memory_usage(&self, py: Python<'_>) -> PyMemoryUsage {
+        let db = Arc::clone(&self.db);
+        py.detach(move || db.memory_usage().into())
+    }
     fn load_readonly_files_to_primary(&self, py: Python<'_>) -> PyResult<usize> {
         let db = Arc::clone(&self.db);
         py.detach(move || db.load_readonly_files_to_primary().map_err(map_error))
     }
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        if Arc::strong_count(&self.db) != 1 || self.active_builders.load(Ordering::Acquire) != 0 {
+        if !owns_db_exclusively(&self.db, Some(&self.active_builders)) {
             return Err(invalid_state(
                 "release all structured cursors, builders, and priority queues before closing",
             ));

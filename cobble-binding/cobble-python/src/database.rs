@@ -8,7 +8,7 @@ use crate::scan::PyScanCursor;
 use crate::schema::{PySchema, PySchemaBuilder, schema};
 use crate::snapshot::{PyGlobalSnapshot, PyPendingSnapshot, snapshot};
 use crate::types::PyBufferResult;
-use crate::types::{PyMemtableType, PyRecoveryMode};
+use crate::types::{PyMemoryUsage, PyMemtableType, PyRecoveryMode, reconfiguration_budget};
 use crate::write_batch::PyWriteBatch;
 use cobble_binding::{Config, ReadOptions, SingleDb, WriteOptions};
 use pyo3::prelude::*;
@@ -441,6 +441,31 @@ impl PySingleDb {
             db.switch_memtable_type(memtable_type.into(), flush_current)
                 .map_err(map_error)
         })
+    }
+
+    /// Pause reads and writes and release scans and schema builders first.
+    /// Shrinking the memtable budget reclaims buffers asynchronously.
+    fn reconfigure_memory(
+        &self,
+        py: Python<'_>,
+        block_cache_size_bytes: u64,
+        memtable_buffer_count: usize,
+    ) -> PyResult<()> {
+        self.ensure_open()?;
+        let budget = reconfiguration_budget(
+            &self.db,
+            None,
+            block_cache_size_bytes,
+            memtable_buffer_count,
+        )?;
+        let db = Arc::clone(&self.db);
+        py.detach(move || db.reconfigure_memory(budget).map_err(map_error))
+    }
+
+    fn memory_usage(&self, py: Python<'_>) -> PyResult<PyMemoryUsage> {
+        self.ensure_open()?;
+        let db = Arc::clone(&self.db);
+        Ok(py.detach(move || db.memory_usage().into()))
     }
 
     fn load_readonly_files_to_primary(&self, py: Python<'_>) -> PyResult<usize> {

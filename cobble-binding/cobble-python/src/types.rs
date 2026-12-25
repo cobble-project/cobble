@@ -1,8 +1,57 @@
-use cobble_binding::{ImportStorageMode, MemtableType, RecoveryMode};
+use crate::error::{invalid_state, map_error};
+use cobble_binding::{ImportStorageMode, MemoryBudget, MemoryUsage, MemtableType, RecoveryMode};
 use pyo3::PyTypeInfo;
 use pyo3::prelude::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) type PickleReduction<T> = (Py<PyAny>, T);
+
+/// Current targets and accounted usage for one writable database, not process RSS.
+#[pyclass(name = "MemoryUsage", module = "pycobble._native", frozen, get_all)]
+pub(crate) struct PyMemoryUsage {
+    block_cache_size_bytes: i64,
+    block_cache_used_bytes: i64,
+    memtable_buffer_count: usize,
+    memtable_budget_bytes: i64,
+    memtable_used_bytes: i64,
+}
+
+impl From<MemoryUsage> for PyMemoryUsage {
+    fn from(usage: MemoryUsage) -> Self {
+        Self {
+            block_cache_size_bytes: usage.budget.block_cache_size.bytes(),
+            block_cache_used_bytes: usage.block_cache_used.bytes(),
+            memtable_buffer_count: usage.budget.memtable_buffer_count,
+            memtable_budget_bytes: usage.memtable_budget.bytes(),
+            memtable_used_bytes: usage.memtable_used.bytes(),
+        }
+    }
+}
+
+pub(crate) fn owns_db_exclusively<T>(db: &Arc<T>, active_builders: Option<&AtomicUsize>) -> bool {
+    Arc::strong_count(db) == 1
+        && active_builders.is_none_or(|count| count.load(Ordering::Acquire) == 0)
+}
+
+pub(crate) fn reconfiguration_budget<T>(
+    db: &Arc<T>,
+    active_builders: Option<&AtomicUsize>,
+    block_cache_size_bytes: u64,
+    memtable_buffer_count: usize,
+) -> PyResult<MemoryBudget> {
+    if !owns_db_exclusively(db, active_builders) {
+        let handles = if active_builders.is_some() {
+            "structured cursors, schema builders, and priority queues"
+        } else {
+            "cursors and schema builders"
+        };
+        return Err(invalid_state(format!(
+            "release all {handles} before reconfiguring memory"
+        )));
+    }
+    MemoryBudget::from_bytes(block_cache_size_bytes, memtable_buffer_count).map_err(map_error)
+}
 
 pub(crate) fn enum_reduce<T: PyTypeInfo>(
     py: Python<'_>,
@@ -259,6 +308,7 @@ impl From<PyImportStorageMode> for ImportStorageMode {
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<PyMemoryUsage>()?;
     module.add_class::<PyRecoveryMode>()?;
     module.add_class::<PyMemtableType>()?;
     module.add_class::<PyImportStorageMode>()?;

@@ -63,6 +63,48 @@ def test_errors_have_stable_codes() -> None:
         raise AssertionError("invalid JSON unexpectedly opened")
 
 
+@pytest.mark.parametrize(
+    "db_type", [pycobble.SingleDb, pycobble.Db, pycobble.StructuredSingleDb, pycobble.StructuredDb]
+)
+def test_memory_reconfiguration(tmp_path: Path, db_type) -> None:
+    options = json.loads(config(tmp_path / "memory"))
+    options.update(memtable_capacity=4096, memtable_buffer_count=2)
+    with db_type.open(json.dumps(options)) as db:
+        initial = db.memory_usage()
+        assert isinstance(initial, pycobble.MemoryUsage)
+        assert initial.block_cache_size_bytes == 0
+        assert initial.memtable_buffer_count == 2
+        assert initial.memtable_budget_bytes == 8192
+        assert initial.memtable_used_bytes == 4096
+
+        builder = db.update_schema()
+        with pytest.raises(pycobble.InternalStateError):
+            db.reconfigure_memory(1048576, 3)
+        del builder
+
+        db.reconfigure_memory(block_cache_size_bytes=1048576, memtable_buffer_count=3)
+        grown = db.memory_usage()
+        assert grown.block_cache_size_bytes == 1048576
+        assert grown.block_cache_used_bytes == 0
+        assert grown.memtable_buffer_count == 3
+        assert grown.memtable_budget_bytes == 12288
+        assert grown.memtable_used_bytes == 4096
+
+        with pytest.raises(pycobble.InputError):
+            db.reconfigure_memory(0, 0)
+        with pytest.raises(pycobble.InputError):
+            db.reconfigure_memory(1 << 63, 1)
+        with pytest.raises(OverflowError):
+            db.reconfigure_memory(-1, 1)
+        assert db.memory_usage().block_cache_size_bytes == 1048576
+
+        db.reconfigure_memory(0, 1)
+        assert db.memory_usage().memtable_budget_bytes == 4096
+
+    with pytest.raises(pycobble.InternalStateError):
+        db.reconfigure_memory(0, 1)
+
+
 def test_scan_cursor_owns_database_access_and_preserves_order(tmp_path: Path) -> None:
     db = pycobble.SingleDb.open(config(tmp_path / "scan"))
     for index in range(19):
