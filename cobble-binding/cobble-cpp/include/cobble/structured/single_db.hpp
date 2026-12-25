@@ -81,6 +81,12 @@ class COBBLE_CPP_API SingleDb final {
   [[nodiscard]] bool RetainSnapshot(SnapshotId snapshot) const;
   [[nodiscard]] bool ExpireSnapshot(SnapshotId snapshot) const;
   void SwitchMemtableType(MemtableType type, bool flush_current) const;
+  // Pause reads and writes and release scans, schema builders, and priority
+  // queues first.
+  // Shrinking the memtable budget reclaims buffers asynchronously.
+  void ReconfigureMemory(std::uint64_t block_cache_size_bytes,
+                         std::size_t memtable_buffer_count) const;
+  [[nodiscard]] MemoryUsage GetMemoryUsage() const;
   [[nodiscard]] std::size_t LoadReadonlyFilesToPrimary() const;
   void Close() const;
 

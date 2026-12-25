@@ -1,5 +1,7 @@
 #include "test_support.hpp"
 
+#include <cobble/structured.hpp>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -238,11 +240,69 @@ void VerifyClosedHandle(cobble::Database& db) {
   COBBLE_CHECK(rejected);
 }
 
+template <typename Database>
+void VerifyMemoryReconfiguration(const std::filesystem::path& path) {
+  const std::string config =
+      R"({"volumes":[{"base_dir":")" + FileUrl(path) +
+      R"(","kinds":["meta","primary_data_priority_high","snapshot"]}],"total_buckets":4,"memtable_capacity":4096,"memtable_buffer_count":2,"block_cache_size":0})";
+  auto db = Database::Open(config);
+  const auto initial = db.GetMemoryUsage();
+  COBBLE_CHECK(initial.block_cache_size_bytes == 0);
+  COBBLE_CHECK(initial.memtable_buffer_count == 2);
+  COBBLE_CHECK(initial.memtable_budget_bytes == 8192);
+  COBBLE_CHECK(initial.memtable_used_bytes == 4096);
+
+  {
+    auto builder = db.UpdateSchema();
+    bool rejected = false;
+    try {
+      db.ReconfigureMemory(1'048'576, 3);
+    } catch (const cobble::Error& error) {
+      rejected = error.Code() == cobble::ErrorCode::kInvalidState;
+    }
+    COBBLE_CHECK(rejected);
+  }
+
+  db.ReconfigureMemory(1'048'576, 3);
+  const auto grown = db.GetMemoryUsage();
+  COBBLE_CHECK(grown.block_cache_size_bytes == 1'048'576);
+  COBBLE_CHECK(grown.block_cache_used_bytes == 0);
+  COBBLE_CHECK(grown.memtable_buffer_count == 3);
+  COBBLE_CHECK(grown.memtable_budget_bytes == 12288);
+  COBBLE_CHECK(grown.memtable_used_bytes == 4096);
+
+  bool rejected = false;
+  try {
+    db.ReconfigureMemory(0, 0);
+  } catch (const cobble::Error& error) {
+    rejected = error.Code() == cobble::ErrorCode::kInput;
+  }
+  COBBLE_CHECK(rejected);
+  COBBLE_CHECK(db.GetMemoryUsage().block_cache_size_bytes == 1'048'576);
+  db.ReconfigureMemory(0, 1);
+  COBBLE_CHECK(db.GetMemoryUsage().memtable_budget_bytes == 4096);
+  db.Close();
+  rejected = false;
+  try {
+    db.ReconfigureMemory(0, 1);
+  } catch (const cobble::Error& error) {
+    rejected = error.Code() == cobble::ErrorCode::kInvalidState;
+  }
+  COBBLE_CHECK(rejected);
+}
+
 }  // namespace
 
 int main() {
   try {
     cobble_test::TempDirectory directory("cobble-cpp-api-coverage");
+    VerifyMemoryReconfiguration<cobble::SingleDb>(directory.path() /
+                                                  "raw-single");
+    VerifyMemoryReconfiguration<cobble::Db>(directory.path() / "raw-shard");
+    VerifyMemoryReconfiguration<cobble::structured::SingleDb>(
+        directory.path() / "structured-single");
+    VerifyMemoryReconfiguration<cobble::structured::Db>(directory.path() /
+                                                        "structured-shard");
     const auto data_url = FileUrl(directory.path() / "database");
     const std::string config =
         R"({"volumes":[{"base_dir":")" + data_url +

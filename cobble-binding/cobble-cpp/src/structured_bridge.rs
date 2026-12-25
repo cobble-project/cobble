@@ -124,6 +124,12 @@ pub(crate) mod ffi {
         max: f64,
     }
 
+    unsafe extern "C++" {
+        include!("cobble-cpp/src/lib.rs.h");
+        #[namespace = "cobble::ffi"]
+        type NativeMemoryUsage = crate::ffi::NativeMemoryUsage;
+    }
+
     extern "Rust" {
         type NativeStructuredDb;
         type NativeStructuredSingleDb;
@@ -619,6 +625,12 @@ pub(crate) mod ffi {
             memtable_type: u8,
             flush_current: bool,
         ) -> Result<()>;
+        fn native_structured_db_reconfigure_memory(
+            db: &NativeStructuredDb,
+            block_cache_size_bytes: u64,
+            memtable_buffer_count: usize,
+        ) -> Result<()>;
+        fn native_structured_db_memory_usage(db: &NativeStructuredDb) -> NativeMemoryUsage;
         fn native_structured_db_load_readonly_files_to_primary(
             db: &NativeStructuredDb,
         ) -> Result<u64>;
@@ -770,6 +782,14 @@ pub(crate) mod ffi {
             memtable_type: u8,
             flush_current: bool,
         ) -> Result<()>;
+        fn native_structured_single_db_reconfigure_memory(
+            db: &NativeStructuredSingleDb,
+            block_cache_size_bytes: u64,
+            memtable_buffer_count: usize,
+        ) -> Result<()>;
+        fn native_structured_single_db_memory_usage(
+            db: &NativeStructuredSingleDb,
+        ) -> NativeMemoryUsage;
         fn native_structured_single_db_load_readonly_files_to_primary(
             db: &NativeStructuredSingleDb,
         ) -> Result<u64>;

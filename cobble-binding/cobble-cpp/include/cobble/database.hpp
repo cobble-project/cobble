@@ -119,6 +119,11 @@ class COBBLE_CPP_API Database final {
   void SetTime(std::uint32_t unix_seconds) const;
   [[nodiscard]] std::uint32_t NowSeconds() const;
   void SwitchMemtableType(MemtableType type, bool flush_current) const;
+  // Pause reads and writes and release scans and schema builders first.
+  // Shrinking the memtable budget reclaims buffers asynchronously.
+  void ReconfigureMemory(std::uint64_t block_cache_size_bytes,
+                         std::size_t memtable_buffer_count) const;
+  [[nodiscard]] MemoryUsage GetMemoryUsage() const;
   [[nodiscard]] std::size_t LoadReadonlyFilesToPrimary() const;
   [[nodiscard]] Schema CurrentSchema() const;
   [[nodiscard]] SchemaBuilder UpdateSchema() const;

@@ -1,4 +1,4 @@
-use cobble_binding::RescaleOptions;
+use cobble_binding::{MemoryBudget, RescaleOptions};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -351,6 +351,37 @@ pub(crate) fn native_structured_single_db_switch_memtable_type(
         .switch_memtable_type(memtable_type(value)?, flush_current)
         .map_err(format_error)
 }
+
+pub(crate) fn native_structured_db_reconfigure_memory(
+    db: &NativeStructuredDb,
+    block_cache_size_bytes: u64,
+    memtable_buffer_count: usize,
+) -> BridgeResult<()> {
+    MemoryBudget::from_bytes(block_cache_size_bytes, memtable_buffer_count)
+        .and_then(|budget| db.db.reconfigure_memory(budget))
+        .map_err(format_error)
+}
+
+pub(crate) fn native_structured_db_memory_usage(db: &NativeStructuredDb) -> ffi::NativeMemoryUsage {
+    db.db.memory_usage().into()
+}
+
+pub(crate) fn native_structured_single_db_reconfigure_memory(
+    db: &NativeStructuredSingleDb,
+    block_cache_size_bytes: u64,
+    memtable_buffer_count: usize,
+) -> BridgeResult<()> {
+    MemoryBudget::from_bytes(block_cache_size_bytes, memtable_buffer_count)
+        .and_then(|budget| db.db.reconfigure_memory(budget))
+        .map_err(format_error)
+}
+
+pub(crate) fn native_structured_single_db_memory_usage(
+    db: &NativeStructuredSingleDb,
+) -> ffi::NativeMemoryUsage {
+    db.db.memory_usage().into()
+}
+
 pub(crate) fn native_structured_db_load_readonly_files_to_primary(
     db: &NativeStructuredDb,
 ) -> BridgeResult<u64> {

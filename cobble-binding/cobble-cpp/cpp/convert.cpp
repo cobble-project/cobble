@@ -72,6 +72,12 @@ BufferResult ToBufferResult(const ffi::NativeBufferResult& native) {
           ToSize(native.row_count, "row_count")};
 }
 
+MemoryUsage ToMemoryUsage(const ffi::NativeMemoryUsage& native) noexcept {
+  return {native.block_cache_size_bytes, native.block_cache_used_bytes,
+          native.memtable_buffer_count, native.memtable_budget_bytes,
+          native.memtable_used_bytes};
+}
+
 rust::Vec<ffi::NativeRange> ToNativeRanges(
     std::span<const BucketRange> ranges) {
   rust::Vec<ffi::NativeRange> native;

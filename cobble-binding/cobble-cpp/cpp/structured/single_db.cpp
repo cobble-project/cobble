@@ -216,6 +216,30 @@ void SingleDb::SwitchMemtableType(MemtableType type, bool flush_current) const {
   });
 }
 
+void SingleDb::ReconfigureMemory(std::uint64_t block_cache_size_bytes,
+                                 std::size_t memtable_buffer_count) const {
+  if (!impl_)
+    throw Error(ErrorCode::kInvalidState,
+                "structured SingleDb has been moved from");
+  if (impl_.use_count() != 1) {
+    throw Error(ErrorCode::kInvalidState,
+                "ReconfigureMemory requires releasing every scan cursor, "
+                "schema builder, and priority queue first");
+  }
+  detail::Translate([&] {
+    structured_ffi::native_structured_single_db_reconfigure_memory(
+        *impl_->native, block_cache_size_bytes, memtable_buffer_count);
+  });
+}
+
+MemoryUsage SingleDb::GetMemoryUsage() const {
+  if (!impl_)
+    throw Error(ErrorCode::kInvalidState,
+                "structured SingleDb has been moved from");
+  return cobble::detail::ToMemoryUsage(
+      structured_ffi::native_structured_single_db_memory_usage(*impl_->native));
+}
+
 std::size_t SingleDb::LoadReadonlyFilesToPrimary() const {
   if (!impl_)
     throw Error(ErrorCode::kInvalidState,

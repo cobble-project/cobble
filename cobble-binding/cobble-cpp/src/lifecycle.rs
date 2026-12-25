@@ -1,6 +1,46 @@
+use cobble_binding::{MemoryBudget, MemoryUsage};
+use std::sync::Arc;
+
 use crate::{
-    BridgeResult, database::NativeDatabase, error::format_cobble_error, error::input_error,
+    BridgeResult, database::NativeDatabase, error::format_cobble_error, error::input_error, ffi,
 };
+
+impl From<MemoryUsage> for ffi::NativeMemoryUsage {
+    fn from(usage: MemoryUsage) -> Self {
+        let bytes = |value: i64| u64::try_from(value).expect("DB memory usage is nonnegative");
+        Self {
+            block_cache_size_bytes: bytes(usage.budget.block_cache_size.bytes()),
+            block_cache_used_bytes: bytes(usage.block_cache_used.bytes()),
+            memtable_buffer_count: usage.budget.memtable_buffer_count,
+            memtable_budget_bytes: bytes(usage.memtable_budget.bytes()),
+            memtable_used_bytes: bytes(usage.memtable_used.bytes()),
+        }
+    }
+}
+
+fn require_exclusive_owner<T>(db: &Arc<T>) -> BridgeResult<()> {
+    if Arc::strong_count(db) != 1 {
+        return Err(format_cobble_error(cobble_binding::Error::InvalidState(
+            "release all scan cursors and schema builders before reconfiguring memory".into(),
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn native_database_reconfigure_memory(
+    db: &NativeDatabase,
+    block_cache_size_bytes: u64,
+    memtable_buffer_count: usize,
+) -> BridgeResult<()> {
+    require_exclusive_owner(&db.db)?;
+    MemoryBudget::from_bytes(block_cache_size_bytes, memtable_buffer_count)
+        .and_then(|budget| db.db.reconfigure_memory(budget))
+        .map_err(format_cobble_error)
+}
+
+pub(crate) fn native_database_memory_usage(db: &NativeDatabase) -> ffi::NativeMemoryUsage {
+    db.db.memory_usage().into()
+}
 
 pub(crate) fn native_database_now_seconds(db: &NativeDatabase) -> u32 {
     db.db.now_seconds()
@@ -42,6 +82,23 @@ pub(crate) fn native_sharded_database_now_seconds(
     db: &crate::sharded_db::NativeShardedDatabase,
 ) -> u32 {
     db.db.now_seconds()
+}
+
+pub(crate) fn native_sharded_database_reconfigure_memory(
+    db: &crate::sharded_db::NativeShardedDatabase,
+    block_cache_size_bytes: u64,
+    memtable_buffer_count: usize,
+) -> BridgeResult<()> {
+    require_exclusive_owner(&db.db)?;
+    MemoryBudget::from_bytes(block_cache_size_bytes, memtable_buffer_count)
+        .and_then(|budget| db.db.reconfigure_memory(budget))
+        .map_err(format_cobble_error)
+}
+
+pub(crate) fn native_sharded_database_memory_usage(
+    db: &crate::sharded_db::NativeShardedDatabase,
+) -> ffi::NativeMemoryUsage {
+    db.db.memory_usage().into()
 }
 
 pub(crate) fn native_sharded_database_set_time(

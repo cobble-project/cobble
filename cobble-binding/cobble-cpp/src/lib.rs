@@ -39,9 +39,11 @@ use database::{
 use distributed_scan::*;
 use error::BridgeResult;
 use lifecycle::{
-    native_database_load_readonly_files_to_primary, native_database_now_seconds,
+    native_database_load_readonly_files_to_primary, native_database_memory_usage,
+    native_database_now_seconds, native_database_reconfigure_memory,
     native_database_switch_memtable_type, native_sharded_database_load_readonly_files_to_primary,
-    native_sharded_database_now_seconds, native_sharded_database_set_time,
+    native_sharded_database_memory_usage, native_sharded_database_now_seconds,
+    native_sharded_database_reconfigure_memory, native_sharded_database_set_time,
     native_sharded_database_switch_memtable_type,
 };
 use metrics::{native_database_metrics, native_sharded_database_metrics};
@@ -94,6 +96,14 @@ use write_batch::{
 #[allow(clippy::too_many_arguments)]
 #[cxx::bridge(namespace = "cobble::ffi")]
 mod ffi {
+    struct NativeMemoryUsage {
+        block_cache_size_bytes: u64,
+        block_cache_used_bytes: u64,
+        memtable_buffer_count: usize,
+        memtable_budget_bytes: u64,
+        memtable_used_bytes: u64,
+    }
+
     struct NativeReadOptions {
         column_family: String,
         columns: Vec<u64>,
@@ -422,6 +432,12 @@ mod ffi {
             kind: u8,
             flush_current: bool,
         ) -> Result<()>;
+        fn native_database_reconfigure_memory(
+            db: &NativeDatabase,
+            block_cache_size_bytes: u64,
+            memtable_buffer_count: usize,
+        ) -> Result<()>;
+        fn native_database_memory_usage(db: &NativeDatabase) -> NativeMemoryUsage;
         fn native_database_load_readonly_files_to_primary(db: &NativeDatabase) -> Result<u64>;
         fn native_database_current_schema(db: &NativeDatabase) -> Result<NativeSchema>;
         fn native_database_update_schema(db: &NativeDatabase) -> Box<NativeSchemaBuilder>;
@@ -610,6 +626,12 @@ mod ffi {
             kind: u8,
             flush_current: bool,
         ) -> Result<()>;
+        fn native_sharded_database_reconfigure_memory(
+            db: &NativeShardedDatabase,
+            block_cache_size_bytes: u64,
+            memtable_buffer_count: usize,
+        ) -> Result<()>;
+        fn native_sharded_database_memory_usage(db: &NativeShardedDatabase) -> NativeMemoryUsage;
         fn native_sharded_database_load_readonly_files_to_primary(
             db: &NativeShardedDatabase,
         ) -> Result<u64>;

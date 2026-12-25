@@ -134,6 +134,12 @@ class COBBLE_CPP_API Db final {
   void SwitchToSnapshot(SnapshotId snapshot);
   [[nodiscard]] std::vector<MetricSample> Metrics() const;
   void SwitchMemtableType(MemtableType type, bool flush_current) const;
+  // Pause reads and writes and release scans, schema builders, and priority
+  // queues first.
+  // Shrinking the memtable budget reclaims buffers asynchronously.
+  void ReconfigureMemory(std::uint64_t block_cache_size_bytes,
+                         std::size_t memtable_buffer_count) const;
+  [[nodiscard]] MemoryUsage GetMemoryUsage() const;
   [[nodiscard]] std::size_t LoadReadonlyFilesToPrimary() const;
   [[nodiscard]] SnapshotId ExpandBucket(
       std::string_view source_db_id,
