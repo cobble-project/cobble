@@ -996,7 +996,10 @@ pub extern "system" fn Java_io_cobble_structured_SingleDb_listSnapshotsJson(
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
-fn single_db_from_handle(env: &mut JNIEnv, handle: jlong) -> Option<&'static StructuredSingleDb> {
+pub(crate) fn single_db_from_handle(
+    env: &mut JNIEnv,
+    handle: jlong,
+) -> Option<&'static StructuredSingleDb> {
     if handle == 0 {
         throw_illegal_state(env, "structured single db handle is disposed".to_string());
         return None;

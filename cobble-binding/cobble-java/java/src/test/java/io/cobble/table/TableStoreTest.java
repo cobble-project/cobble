@@ -33,6 +33,24 @@ class TableStoreTest {
     @TempDir Path root;
 
     @Test
+    void tablesAndStoreShareOneMemoryBudget() {
+        Config config = new Config().addVolume(root.toUri().toString()).totalBuckets(1);
+        try (TableStore store = TableStore.open(config);
+                Table left = store.createTable("left", SCHEMA);
+                Table right = store.createTable("right", SCHEMA)) {
+            left.put(Arrays.asList(Value.int64(1), Value.string("before")));
+            left.reconfigureMemory(0, 1);
+            assertEquals(1, store.memoryUsage().memtableBufferCount());
+            assertEquals(0, right.memoryUsage().blockCacheSizeBytes());
+            store.reconfigureMemory(1 << 20, 3);
+            assertEquals(3, left.memoryUsage().memtableBufferCount());
+            assertEquals(1 << 20, right.memoryUsage().blockCacheSizeBytes());
+            TableKey key = left.keyBuilder().push(Value.int64(1)).build();
+            assertEquals(Value.string("before"), left.get(key).get(1));
+        }
+    }
+
+    @Test
     void rescalesAllTablesWithExclusiveHandlesAndOptionalSnapshots() {
         Config config = new Config().addVolume(root.toUri().toString()).totalBuckets(4);
         config.snapshotOnFlush = false;

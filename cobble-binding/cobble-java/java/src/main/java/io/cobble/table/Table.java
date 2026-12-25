@@ -3,6 +3,7 @@ package io.cobble.table;
 import io.cobble.Db;
 import io.cobble.DirectColumns;
 import io.cobble.DirectScanEntry;
+import io.cobble.MemoryUsage;
 import io.cobble.MetricSample;
 import io.cobble.NativeObject;
 import io.cobble.PendingSnapshot;
@@ -115,6 +116,21 @@ public final class Table extends NativeObject {
     public List<MetricSample> metrics() {
         ensureUsable();
         return parseMetricSamples(metricsJson(nativeHandle));
+    }
+
+    /**
+     * Adjust limits for all tables sharing this DB. Finish reads and writes and close scans first.
+     * Reducing the buffer count schedules a flush without waiting for disk I/O.
+     */
+    public void reconfigureMemory(long blockCacheSizeBytes, int memtableBufferCount) {
+        ensureUsable();
+        reconfigureMemoryNative(nativeHandle, blockCacheSizeBytes, memtableBufferCount);
+    }
+
+    /** Returns current limits and accounted memory across all tables sharing this DB. */
+    public MemoryUsage memoryUsage() {
+        ensureUsable();
+        return memoryUsageNative(nativeHandle);
     }
 
     public TableSchema schema() {
@@ -918,6 +934,11 @@ public final class Table extends NativeObject {
     private static native String refreshNative(long nativeHandle);
 
     private static native String metricsJson(long nativeHandle);
+
+    private static native void reconfigureMemoryNative(
+            long handle, long blockCacheSizeBytes, int memtableBufferCount);
+
+    private static native MemoryUsage memoryUsageNative(long handle);
 
     private static native long asyncSnapshotNative(
             long nativeHandle, CompletableFuture<String> snapshotJsonFuture);

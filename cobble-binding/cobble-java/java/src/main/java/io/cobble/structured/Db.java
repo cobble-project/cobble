@@ -3,6 +3,7 @@ package io.cobble.structured;
 import io.cobble.Config;
 import io.cobble.DirectDeleteBatch;
 import io.cobble.DirectIoUtils;
+import io.cobble.MemoryUsage;
 import io.cobble.MetricSample;
 import io.cobble.NativeLoader;
 import io.cobble.NativeObject;
@@ -1489,6 +1490,19 @@ public final class Db extends NativeObject {
     }
 
     /**
+     * Adjust the entire DB's memory limits. Finish reads and writes and close scans and schema
+     * builders first. Reducing the buffer count schedules a flush without waiting for disk I/O.
+     */
+    public void reconfigureMemory(long blockCacheSizeBytes, int memtableBufferCount) {
+        reconfigureMemoryNative(nativeHandle, blockCacheSizeBytes, memtableBufferCount);
+    }
+
+    /** Returns current limits and accounted memory across this DB. */
+    public MemoryUsage memoryUsage() {
+        return memoryUsageNative(nativeHandle);
+    }
+
+    /**
      * Switch this active structured handle to an exact historical snapshot.
      *
      * <p>The call must not overlap reads or writes on this handle. It does not create a snapshot;
@@ -1881,6 +1895,11 @@ public final class Db extends NativeObject {
 
     private static native void switchMemtableType(
             long nativeHandle, String memtableType, boolean flushCurrent);
+
+    private static native void reconfigureMemoryNative(
+            long handle, long blockCacheSizeBytes, int memtableBufferCount);
+
+    private static native MemoryUsage memoryUsageNative(long handle);
 
     private static native void switchToSnapshot(long nativeHandle, long snapshotId);
 

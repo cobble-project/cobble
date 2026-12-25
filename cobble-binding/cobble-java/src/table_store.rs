@@ -12,7 +12,7 @@ use jni::objects::{JClass, JIntArray, JString};
 use jni::sys::{JNI_FALSE, jboolean, jint, jlong, jobject, jstring};
 use std::time::Duration;
 
-fn store_from_handle_or_throw(
+pub(crate) fn store_from_handle_or_throw(
     env: &mut JNIEnv,
     native_handle: jlong,
 ) -> Option<&'static mut TableStore> {

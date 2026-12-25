@@ -2,6 +2,7 @@ package io.cobble.table;
 
 import io.cobble.Config;
 import io.cobble.ImportStorageMode;
+import io.cobble.MemoryUsage;
 import io.cobble.NativeLoader;
 import io.cobble.NativeObject;
 import io.cobble.RescaleOptions;
@@ -49,6 +50,23 @@ public final class TableStore extends NativeObject {
     /** Returns the database shard ID. */
     public String id() {
         return withHandle(TableStore::idNative);
+    }
+
+    /**
+     * Adjust limits shared by all tables in this store. Finish reads and writes and close scans
+     * first. Reducing the buffer count schedules a flush without waiting for disk I/O.
+     */
+    public void reconfigureMemory(long blockCacheSizeBytes, int memtableBufferCount) {
+        withHandle(
+                handle -> {
+                    reconfigureMemoryNative(handle, blockCacheSizeBytes, memtableBufferCount);
+                    return null;
+                });
+    }
+
+    /** Returns current limits and accounted memory across the store. */
+    public MemoryUsage memoryUsage() {
+        return withHandle(TableStore::memoryUsageNative);
     }
 
     /** Creates a table or opens it when its persisted schema is identical. */
@@ -191,6 +209,11 @@ public final class TableStore extends NativeObject {
             String configJson, int[] rangeStartsInclusive, int[] rangeEndsInclusive, String dbId);
 
     private static native String idNative(long handle);
+
+    private static native void reconfigureMemoryNative(
+            long handle, long blockCacheSizeBytes, int memtableBufferCount);
+
+    private static native MemoryUsage memoryUsageNative(long handle);
 
     private static native Table createTableNative(long handle, String name, String schemaJson);
 

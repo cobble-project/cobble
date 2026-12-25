@@ -17,6 +17,7 @@ mod db;
 mod dedicated_compaction;
 mod direct_batch;
 mod direct_delete;
+mod memory;
 mod metrics;
 mod process_file_systems;
 mod read_only_db;

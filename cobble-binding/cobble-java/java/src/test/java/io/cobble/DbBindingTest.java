@@ -60,6 +60,47 @@ import static org.junit.jupiter.api.Assertions.*;
 class DbBindingTest {
 
     @Test
+    void writableDatabasesExposeRuntimeMemoryLimits(@TempDir Path root) {
+        Config config = new Config().addVolume(root.toUri().toString()).totalBuckets(1);
+        config.memtableCapacity = 64 * 1024;
+        config.memtableBufferCount = 2;
+        config.blockCacheSize = 0;
+        byte[] key = {1};
+        byte[] value = {2};
+        Db raw = Db.open(config);
+        try (Db db = raw) {
+            db.put(0, key, 0, value);
+            db.reconfigureMemory(3L << 30, 3);
+            MemoryUsage sample = db.memoryUsage();
+            assertEquals(3L << 30, sample.blockCacheSizeBytes());
+            assertEquals(3, sample.memtableBufferCount());
+            assertEquals(3L * config.memtableCapacity, sample.memtableBudgetBytes());
+            assertEquals(config.memtableCapacity.longValue(), sample.memtableUsedBytes());
+            assertThrows(IllegalArgumentException.class, () -> db.reconfigureMemory(-1, 2));
+            assertThrows(IllegalArgumentException.class, () -> db.reconfigureMemory(0, 0));
+            assertEquals(3, db.memoryUsage().memtableBufferCount());
+            db.reconfigureMemory(0, 1);
+            assertArrayEquals(value, db.get(0, key, 0));
+            assertEquals(0, db.memoryUsage().blockCacheUsedBytes());
+            assertEquals(3, sample.memtableBufferCount());
+        }
+        assertThrows(IllegalStateException.class, raw::memoryUsage);
+        assertThrows(IllegalStateException.class, () -> raw.reconfigureMemory(0, 1));
+        try (SingleDb db = SingleDb.open(config)) {
+            db.reconfigureMemory(1024, 3);
+            assertEquals(1024, db.memoryUsage().blockCacheSizeBytes());
+        }
+        try (io.cobble.structured.Db db = io.cobble.structured.Db.open(config)) {
+            db.reconfigureMemory(1024, 3);
+            assertEquals(3, db.memoryUsage().memtableBufferCount());
+        }
+        try (io.cobble.structured.SingleDb db = io.cobble.structured.SingleDb.open(config)) {
+            db.reconfigureMemory(1024, 3);
+            assertEquals(3L * config.memtableCapacity, db.memoryUsage().memtableBudgetBytes());
+        }
+    }
+
+    @Test
     void tableOrdinaryPointReadsUseDirectIoWithoutUnsafeAccess() throws Exception {
         Path dataDir = Files.createTempDirectory("cobble-java-table-direct-point-");
         Config config = new Config().addVolume(dataDir.toString()).numColumns(1).totalBuckets(1);

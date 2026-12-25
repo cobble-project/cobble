@@ -249,6 +249,19 @@ public final class SingleDb extends NativeObject {
                 nativeHandle, memtableType.name().toLowerCase(Locale.ROOT), flushCurrent);
     }
 
+    /**
+     * Adjust the entire DB's memory limits. Finish reads and writes and close scans and schema
+     * builders first. Reducing the buffer count schedules a flush without waiting for disk I/O.
+     */
+    public void reconfigureMemory(long blockCacheSizeBytes, int memtableBufferCount) {
+        reconfigureMemoryNative(nativeHandle, blockCacheSizeBytes, memtableBufferCount);
+    }
+
+    /** Returns current limits and accounted memory across this DB. */
+    public MemoryUsage memoryUsage() {
+        return memoryUsageNative(nativeHandle);
+    }
+
     /** Trigger snapshot creation asynchronously and return future of global snapshot payload. */
     public CompletableFuture<GlobalSnapshot> asyncSnapshot() {
         CompletableFuture<String> snapshotJsonFuture = new CompletableFuture<>();
@@ -356,6 +369,11 @@ public final class SingleDb extends NativeObject {
 
     private static native void switchMemtableType(
             long nativeHandle, String memtableType, boolean flushCurrent);
+
+    private static native void reconfigureMemoryNative(
+            long handle, long blockCacheSizeBytes, int memtableBufferCount);
+
+    private static native MemoryUsage memoryUsageNative(long handle);
 
     private static native void asyncSnapshot(
             long nativeHandle, CompletableFuture<String> snapshotJsonFuture);
