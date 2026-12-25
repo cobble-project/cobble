@@ -1,4 +1,4 @@
-use crate::cache::new_block_cache_with_config;
+use crate::cache::{MeteredBlockCache, new_block_cache_with_config};
 use crate::db_builder::DbBuilder;
 use crate::db_iter::{DbIterator, DbIteratorOptions};
 use crate::db_state::{DbStateHandle, LSMTreeScope, bucket_range_fits_total};
@@ -29,6 +29,7 @@ use crate::writer_options::WriterOptions;
 use crate::{Config, ReadOptions, ScanOptions, TimeProvider, WriteOptions};
 use bytes::Bytes;
 use log::{info, warn};
+use size::Size;
 use std::collections::HashMap;
 use std::ops::{ControlFlow, Range, RangeInclusive};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,6 +68,9 @@ pub struct Db {
     db_lifecycle: Arc<DbLifecycle>,
     db_state: Arc<DbStateHandle>,
     config: Config,
+    // Serialize adjustments and usage samples without locking ordinary reads or writes.
+    memory_budget: Mutex<MemoryBudget>,
+    block_cache: Arc<MeteredBlockCache>,
     file_manager: Arc<FileManager>,
     lsm_tree: Arc<LSMTree>,
     memtable_manager: Arc<MemtableManager>,
@@ -97,6 +101,40 @@ pub struct Db {
     /// Durable WAL replayed while the current writer has WAL disabled. This is runtime-only: the
     /// next successfully published snapshot records and truncates this boundary.
     recovered_wal_checkpoint: Arc<Mutex<Option<RecoveredWalCheckpoint>>>,
+}
+
+/// Runtime limits shared by all column families in one writable DB.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryBudget {
+    /// In-memory block cache capacity. Zero disables caching.
+    pub block_cache_size: Size,
+    /// Number of fixed-size memtable buffers. Must be at least one.
+    pub memtable_buffer_count: usize,
+}
+
+impl MemoryBudget {
+    /// Build a budget from a cache capacity in bytes and a count of fixed-size write buffers.
+    pub fn from_bytes(block_cache_size: u64, memtable_buffer_count: usize) -> Result<Self> {
+        let bytes = i64::try_from(block_cache_size)
+            .map_err(|_| Error::InputError("block cache size exceeds i64::MAX".into()))?;
+        MemtableManager::validate_buffer_count(memtable_buffer_count)?;
+        Ok(Self {
+            block_cache_size: Size::from_const(bytes),
+            memtable_buffer_count,
+        })
+    }
+}
+
+/// Memory accounted to the DB's cache and write buffers, not process RSS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryUsage {
+    pub budget: MemoryBudget,
+    /// Weight of resident blocks, excluding evicted blocks still held by readers.
+    pub block_cache_used: Size,
+    /// Total target capacity across all memtable buffers.
+    pub memtable_budget: Size,
+    /// Reserved capacity of live buffers, including those retained by scans or flushes.
+    pub memtable_used: Size,
 }
 
 /// Storage ownership policy for cross-database snapshot imports and bucket expansion.
@@ -392,6 +430,49 @@ impl Db {
     /// Return the metrics samples for this database.
     pub fn metrics(&self) -> Vec<crate::MetricSample> {
         metrics_registry::snapshot_metrics(Some(&self.id))
+    }
+
+    /// Adjust memory limits with exclusive DB access. Stop issuing reads and writes and
+    /// release scan cursors and schema builders before calling. Existing accesses drain;
+    /// new reads and writes are rejected until the adjustment finishes.
+    ///
+    /// Lowering the buffer count schedules a flush of the non-empty active memtable.
+    /// Buffers are reclaimed asynchronously. Cache eviction is synchronous and does not
+    /// trigger a flush. The disk cache tier and individual buffer size are unchanged.
+    /// These runtime settings survive a snapshot switch but not a fresh open.
+    pub fn reconfigure_memory(&self, budget: MemoryBudget) -> Result<()> {
+        let _access = self.db_lifecycle.begin_exclusive_access()?;
+        let mut current = self.memory_budget.lock().unwrap();
+        if *current == budget {
+            return Ok(());
+        }
+        let memtable_bytes = MemtableManager::budget_bytes(
+            self.config.memtable_capacity_bytes()?,
+            budget.memtable_buffer_count,
+        )?;
+        if current.block_cache_size != budget.block_cache_size {
+            let capacity = crate::util::size_to_usize("block_cache_size", budget.block_cache_size)
+                .map_err(Error::ConfigError)?;
+            self.block_cache.resize(capacity)?;
+        }
+        let resize_memtable = current.memtable_buffer_count != budget.memtable_buffer_count;
+        *current = budget;
+        if resize_memtable {
+            self.memtable_manager.set_memory_budget(memtable_bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Sample current targets and usage. Occupancy can change as reads and writes proceed.
+    pub fn memory_usage(&self) -> MemoryUsage {
+        let budget = self.memory_budget.lock().unwrap();
+        let (target, reserved) = self.memtable_manager.memory_usage();
+        MemoryUsage {
+            budget: *budget,
+            block_cache_used: Size::from_const(self.block_cache.memory_usage() as i64),
+            memtable_budget: Size::from_const(target as i64),
+            memtable_used: Size::from_const(reserved as i64),
+        }
     }
 
     fn scopes_for_bucket_ranges_and_column_families(
@@ -1576,14 +1657,13 @@ impl Db {
         lsm_tree.set_sst_pinned_metadata_partitions_enabled(
             config.sst_pinned_metadata_partitions_enabled,
         );
-        if block_cache_size > 0 {
-            lsm_tree.set_block_cache(Some(new_block_cache_with_config(
-                &config,
-                &id,
-                block_cache_size,
-                hybrid_cache_plan.as_ref(),
-            )?));
-        }
+        let block_cache = new_block_cache_with_config(
+            &config,
+            &id,
+            block_cache_size,
+            hybrid_cache_plan.as_ref(),
+        )?;
+        lsm_tree.set_block_cache(Some(block_cache.clone()));
         let latest_schema = schema_manager.latest_schema();
         Self::ensure_multi_lsm_scopes_for_schema(&db_state, latest_schema.as_ref())?;
         let lsm_topology_lock = Arc::new(Mutex::new(()));
@@ -1818,6 +1898,11 @@ impl Db {
             db_governance,
             db_lifecycle,
             db_state,
+            memory_budget: Mutex::new(MemoryBudget {
+                block_cache_size: config.block_cache_size,
+                memtable_buffer_count: config.memtable_buffer_count,
+            }),
+            block_cache,
             config,
             file_manager: Arc::clone(&file_manager),
             lsm_tree,

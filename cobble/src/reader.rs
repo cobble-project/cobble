@@ -221,7 +221,7 @@ impl Reader {
         let snapshot_id = global_snapshot.id;
         let bucket_map = build_bucket_map(&global_snapshot)?;
         let db_id = Uuid::new_v4().to_string();
-        let block_cache = if block_cache_size > 0 {
+        let block_cache: Option<BlockCache> = if block_cache_size > 0 {
             Some(new_block_cache_with_config(
                 &config,
                 &db_id,
@@ -311,7 +311,7 @@ impl Reader {
         config.total_buckets = global_snapshot.total_buckets;
         let bucket_map = build_bucket_map(&global_snapshot)?;
         let db_id = Uuid::new_v4().to_string();
-        let block_cache = if block_cache_size > 0 {
+        let block_cache: Option<BlockCache> = if block_cache_size > 0 {
             Some(new_block_cache_with_config(
                 &config,
                 &db_id,

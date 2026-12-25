@@ -1649,6 +1649,65 @@ fn test_memtable_reuses_buffer_after_flush() {
 }
 
 #[test]
+fn resizing_memtable_budget_reclaims_gradually_and_wakes_writers() {
+    const CAPACITY: usize = 256;
+    let root = tempfile::tempdir().unwrap();
+    let fs = FileSystemRegistry::new()
+        .get_or_register(root.path().to_str().unwrap())
+        .unwrap();
+    let metrics = Arc::new(MetricsManager::new("memtable-budget-test"));
+    let file_manager = Arc::new(FileManager::with_defaults(fs, Arc::clone(&metrics)).unwrap());
+    let lsm_tree = Arc::new(LSMTree::with_state(Arc::new(DbStateHandle::new()), metrics));
+    let manager = MemtableManager::new(
+        file_manager,
+        lsm_tree,
+        MemtableManagerOptions {
+            memtable_capacity: CAPACITY,
+            buffer_count: 2,
+            ..MemtableManagerOptions::default()
+        },
+    )
+    .unwrap();
+    manager.open().unwrap();
+    assert_eq!(manager.memory_usage(), (2 * CAPACITY, CAPACITY));
+
+    let value = RefValue::new(vec![Some(RefColumn::new(ValueType::Put, b"value"))]);
+    manager.put(&RefKey::new(0, b"first"), &value).unwrap();
+    let first = manager.db_state.load().active.clone().unwrap();
+    manager.flush_active().unwrap();
+    assert!(manager.wait_for_flushes().remove(0).is_ok());
+    manager.put(&RefKey::new(0, b"second"), &value).unwrap();
+    let second = manager.db_state.load().active.clone().unwrap();
+
+    manager.set_memory_budget(CAPACITY).unwrap();
+    assert_eq!(manager.memory_usage(), (CAPACITY, 2 * CAPACITY));
+    assert!(manager.wait_for_flushes().remove(0).is_ok());
+    assert!(manager.db_state.load().active.is_none());
+
+    drop(first);
+    assert_eq!(manager.memory_usage(), (CAPACITY, CAPACITY));
+    assert!(manager.db_state.load().active.is_none());
+
+    // Hold the same lock as a blocked writer so growth cannot notify before we wait.
+    std::thread::scope(|scope| {
+        let state = manager.state.lock().unwrap();
+        scope.spawn(|| manager.set_memory_budget(2 * CAPACITY).unwrap());
+        let (_state, wake) = manager
+            .buffer_ready
+            .wait_timeout(state, Duration::from_secs(5))
+            .unwrap();
+        assert!(!wake.timed_out(), "budget growth did not notify writers");
+    });
+    assert!(manager.db_state.load().active.is_some());
+    manager.put(&RefKey::new(0, b"third"), &value).unwrap();
+    assert_eq!(manager.memory_usage(), (2 * CAPACITY, 2 * CAPACITY));
+    // The flush worker may still hold the second table just after reporting the result.
+    manager.close().unwrap();
+    drop(second);
+    assert_eq!(manager.memory_usage(), (2 * CAPACITY, CAPACITY));
+}
+
+#[test]
 fn rescale_flush_wait_rechecks_lifecycle_without_notification() {
     for outcome in ["complete", "close", "error"] {
         let root = tempfile::tempdir().unwrap();
@@ -1794,15 +1853,18 @@ fn test_oversized_put_ref_uses_special_vec_memtable_and_can_overcommit_budget() 
     let big_value = vec![b'x'; 1024];
     let value = RefValue::new(vec![Some(RefColumn::new(ValueType::Put, &big_value))]);
     manager.put(&key, &value).unwrap();
+    assert_eq!(
+        manager.memory_usage(),
+        (128, VecMemtable::estimate_capacity_for_ref(&key, &value, 1)),
+    );
     manager.flush_active().unwrap();
 
     let results = manager.wait_for_flushes();
     assert_eq!(results.len(), 1);
     assert_eq!(lsm_tree.level_files(0).len(), 1);
 
-    let state = manager.state.lock().unwrap();
-    assert_eq!(state.in_flight, 0);
-    assert_eq!(state.budget, 0);
+    manager.wait_for_active_memtable_type().unwrap();
+    assert_eq!(manager.memory_usage(), (128, 128));
     cleanup_test_root();
 }
 

@@ -74,6 +74,14 @@ impl TableHandle {
         self.table.metrics()
     }
 
+    pub fn reconfigure_memory(&self, budget: cobble::MemoryBudget) -> Result<()> {
+        self.table.reconfigure_memory(budget)
+    }
+
+    pub fn memory_usage(&self) -> cobble::MemoryUsage {
+        self.table.memory_usage()
+    }
+
     pub fn direct_buffer_pool_config(&self) -> Result<(usize, usize)> {
         cobble::ffi::db_direct_buffer_pool_config(self.table.db()).map_err(Into::into)
     }

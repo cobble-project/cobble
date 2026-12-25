@@ -266,6 +266,10 @@ fn test_structured_db_get_and_scan_return_structured_values() {
     db.merge(0, b"k1", 1, vec![Bytes::from_static(b"c")])
         .unwrap();
 
+    let budget = cobble::MemoryBudget::from_bytes(0, 1).unwrap();
+    db.reconfigure_memory(budget).unwrap();
+    assert_eq!(db.memory_usage().budget, budget);
+
     let row = db.get(0, b"k1").unwrap().expect("row exists");
     assert_eq!(
         row[0],

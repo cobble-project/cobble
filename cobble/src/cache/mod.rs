@@ -4,7 +4,7 @@ mod preload;
 
 pub use block::{BlockCache, BlockCacheKey, BlockCacheKind, CachedBlock};
 pub(crate) use block::{
-    ScanHotBlockHandle, ScanHotBlockRegistry, bucket_scoped_cache_namespace,
+    MeteredBlockCache, ScanHotBlockHandle, ScanHotBlockRegistry, bucket_scoped_cache_namespace,
     cache_namespace_for_db_id, data_block_cache_key, new_block_cache_with_config,
 };
 #[cfg(test)]

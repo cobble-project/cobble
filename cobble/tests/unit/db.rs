@@ -709,6 +709,125 @@ impl DbGovernance for RecordingGovernance {
 }
 
 #[test]
+fn reconfigure_memory_drains_accesses_and_rotates_only_on_buffer_shrink() {
+    let root = tempfile::tempdir().unwrap();
+    let db = open_db(Config {
+        snapshot_on_flush: true,
+        active_memtable_incremental_snapshot_ratio: 1.0,
+        memtable_capacity: Size::from_kib(8),
+        block_cache_size: Size::from_mib(1),
+        ..config_with_small_memtable(root.path().to_str().unwrap())
+    });
+    db.put(0, b"k", 0, b"v").unwrap();
+    let mut budget = db.memory_usage().budget;
+    budget.block_cache_size = Size::from_const(0);
+    db.reconfigure_memory(budget).unwrap();
+    budget.memtable_buffer_count = 3;
+    db.reconfigure_memory(budget).unwrap();
+    assert!(db.memtable_manager.wait_for_flushes().is_empty());
+
+    budget.memtable_buffer_count = 2;
+    std::thread::scope(|scope| {
+        let cursor = db.scan_bounds(0, None, None).unwrap();
+        let resize = scope.spawn(|| db.reconfigure_memory(budget));
+        db.db_lifecycle.wait_for_access_waiters(1);
+        assert!(matches!(db.get(0, b"k"), Err(Error::InvalidState(_))));
+        assert!(matches!(
+            db.put(0, b"k", 0, b"x"),
+            Err(Error::InvalidState(_))
+        ));
+        drop(cursor);
+        resize.join().unwrap().unwrap();
+    });
+    // Even with incremental snapshots enabled, the old active must reach L0.
+    let results = db.memtable_manager.wait_for_flushes();
+    assert!(matches!(results.as_slice(), [Ok(_)]));
+    assert_eq!(db.lsm_tree.level_files(0).len(), 1);
+    assert_eq!(
+        db.get(0, b"k").unwrap().unwrap()[0].as_deref(),
+        Some(&b"v"[..])
+    );
+
+    budget.memtable_buffer_count = 1;
+    db.reconfigure_memory(budget).unwrap();
+    // Only the non-empty shrink should have created an automatic snapshot.
+    assert_eq!(db.create_snapshot_and_wait("after resize").unwrap(), 1);
+    db.put(0, b"k", 0, b"updated").unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn reconfigure_memory_keeps_existing_blocks_and_disables_admission_at_zero() {
+    assert!(MemoryBudget::from_bytes(u64::MAX, 1).is_err());
+    assert!(MemoryBudget::from_bytes(0, 0).is_err());
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config_with_small_memtable(root.path().to_str().unwrap());
+    config.block_cache_size = Size::from_const(0);
+    config.memtable_capacity = Size::from_kib(8);
+    let db = open_db(config);
+    let initial = db.memory_usage();
+    assert_eq!(initial.memtable_budget, Size::from_kib(16));
+    assert_eq!(initial.memtable_used, Size::from_kib(8));
+
+    db.put(0, b"k", 0, b"v").unwrap();
+    db.create_snapshot_and_wait("memory budget test").unwrap();
+    let read = || {
+        assert_eq!(
+            db.get(0, b"k").unwrap().unwrap()[0].as_deref(),
+            Some(&b"v"[..])
+        )
+    };
+    read();
+    assert_eq!(db.memory_usage().block_cache_used, Size::from_const(0));
+
+    let mut budget = MemoryBudget {
+        block_cache_size: Size::from_mib(1),
+        memtable_buffer_count: 3,
+    };
+    db.reconfigure_memory(budget).unwrap();
+    read();
+    let warm = db.memory_usage();
+    assert_eq!(warm.budget, budget);
+    assert_eq!(warm.memtable_budget, Size::from_kib(24));
+    assert!(warm.block_cache_used.bytes() > 0);
+
+    for invalid in [
+        MemoryBudget {
+            memtable_buffer_count: 0,
+            ..initial.budget
+        },
+        MemoryBudget {
+            memtable_buffer_count: usize::MAX,
+            ..initial.budget
+        },
+        MemoryBudget {
+            block_cache_size: Size::from_const(-1),
+            ..initial.budget
+        },
+    ] {
+        assert!(db.reconfigure_memory(invalid).is_err());
+        assert_eq!(db.memory_usage().budget, budget);
+    }
+    budget.block_cache_size = Size::from_mib(2);
+    db.reconfigure_memory(budget).unwrap();
+    assert_eq!(db.memory_usage().block_cache_used, warm.block_cache_used);
+    budget.block_cache_size = Size::from_const(8);
+    db.reconfigure_memory(budget).unwrap();
+    assert!(db.memory_usage().block_cache_used.bytes() <= 8);
+    db.reconfigure_memory(initial.budget).unwrap();
+    read();
+    assert_eq!(db.memory_usage().block_cache_used, Size::from_const(0));
+    db.reconfigure_memory(warm.budget).unwrap();
+    read();
+    assert!(db.memory_usage().block_cache_used.bytes() > 0);
+    db.close().unwrap();
+    assert!(matches!(
+        db.reconfigure_memory(warm.budget),
+        Err(Error::InvalidState(_))
+    ));
+}
+
+#[test]
 #[serial(file)]
 fn test_db_rejects_mutation_and_read_after_close() {
     let root = "/tmp/db_state_after_close";

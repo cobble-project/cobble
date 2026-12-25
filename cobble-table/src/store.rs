@@ -3,8 +3,8 @@ use crate::transform::TableSchemaTransformFactories;
 use crate::{Result, Table, TableSchema};
 use bytes::Bytes;
 use cobble::{
-    Config, Db, DbBuilder, ImportStorageMode, MergeOperatorResolver, MetricSample, RescaleOptions,
-    ShardSnapshotMetadata,
+    Config, Db, DbBuilder, ImportStorageMode, MemoryBudget, MemoryUsage, MergeOperatorResolver,
+    MetricSample, RescaleOptions, ShardSnapshotMetadata,
 };
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -140,6 +140,17 @@ impl TableStore {
     /// Metrics include all tables and column families in this store.
     pub fn metrics(&self) -> Vec<MetricSample> {
         self.db.metrics()
+    }
+
+    /// Adjust shared memory limits with exclusive access. Keep table handles, but finish
+    /// reads, writes and scans first. Reducing the buffer count schedules a memtable flush.
+    pub fn reconfigure_memory(&self, budget: MemoryBudget) -> Result<()> {
+        Ok(self.db.reconfigure_memory(budget)?)
+    }
+
+    /// Current memory targets and usage across all tables in this store.
+    pub fn memory_usage(&self) -> MemoryUsage {
+        self.db.memory_usage()
     }
 
     /// Capture all tables at one shard boundary without waiting for manifest publication.

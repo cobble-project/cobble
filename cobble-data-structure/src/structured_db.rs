@@ -1586,6 +1586,16 @@ impl StructuredDb {
         self.db.metrics()
     }
 
+    /// Adjust shared limits as in [Db::reconfigure_memory]. Finish reads, writes and scans first.
+    pub fn reconfigure_memory(&self, budget: cobble::MemoryBudget) -> Result<()> {
+        self.db.reconfigure_memory(budget)
+    }
+
+    /// Current memory targets and usage across all column families.
+    pub fn memory_usage(&self) -> cobble::MemoryUsage {
+        self.db.memory_usage()
+    }
+
     pub fn current_schema(&self) -> StructuredSchema {
         self.structured_schema.as_ref().clone()
     }

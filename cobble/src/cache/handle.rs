@@ -9,6 +9,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub trait CacheHandle<K, V>: Send + Sync {
+    fn enabled(&self) -> bool {
+        true
+    }
+
     fn get(&self, key: &K) -> Option<V>;
     fn insert(&self, key: K, value: V);
     fn remove(&self, key: &K);
@@ -70,6 +74,25 @@ where
     K: foyer::StorageKey + Clone,
     V: foyer::StorageValue + Clone,
 {
+    pub(crate) fn is_hybrid(&self) -> bool {
+        matches!(self.backend, FoyerCacheBackend::Hybrid(_))
+    }
+
+    pub(crate) fn resize(&self, capacity: usize) -> Result<()> {
+        match &self.backend {
+            FoyerCacheBackend::Memory(cache) => cache.resize(capacity),
+            FoyerCacheBackend::Hybrid(cache) => cache.inner.memory().resize(capacity),
+        }
+        .map_err(|err| Error::ConfigError(format!("Failed to resize block cache: {err}")))
+    }
+
+    pub(crate) fn usage(&self) -> usize {
+        match &self.backend {
+            FoyerCacheBackend::Memory(cache) => cache.usage(),
+            FoyerCacheBackend::Hybrid(cache) => cache.inner.memory().usage(),
+        }
+    }
+
     pub fn new(
         capacity: usize,
         weighter: impl Fn(&K, &V) -> usize + Send + Sync + 'static,

@@ -44,6 +44,16 @@ impl StructuredSingleDb {
         &self.db
     }
 
+    /// Adjust shared limits as in [cobble::Db::reconfigure_memory]. Finish reads, writes and scans first.
+    pub fn reconfigure_memory(&self, budget: cobble::MemoryBudget) -> Result<()> {
+        self.db.reconfigure_memory(budget)
+    }
+
+    /// Current memory targets and usage across all column families.
+    pub fn memory_usage(&self) -> cobble::MemoryUsage {
+        self.db.memory_usage()
+    }
+
     #[cfg(feature = "ffi")]
     pub(crate) fn jni_direct_buffer_pool_config(&self) -> Result<(usize, usize)> {
         cobble::ffi::db_direct_buffer_pool_config(self.db.db())

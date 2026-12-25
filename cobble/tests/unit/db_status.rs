@@ -3,7 +3,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 impl DbLifecycle {
-    fn wait_for_access_waiters(&self, expected: usize) {
+    pub(crate) fn wait_for_access_waiters(&self, expected: usize) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if *self.access_wait_mutex.lock().unwrap() == expected {

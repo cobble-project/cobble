@@ -118,7 +118,6 @@ pub(crate) struct MemtableManager {
     vlog_store: Arc<VlogStore>,
     schema_manager: Arc<SchemaManager>,
     memtable_capacity: usize,
-    total_budget: i64,
     reclaimer: MemtableReclaimer,
     write_stall_limit: usize,
     flush_tx: Mutex<Option<mpsc::Sender<FlushJob>>>,
@@ -138,7 +137,9 @@ pub(crate) struct MemtableManager {
 
 struct MemtableManagerState {
     memtable_type: MemtableType,
-    budget: i64,
+    total_budget: usize,
+    /// Capacity charged to live buffers, including flushed buffers still held by readers.
+    reserved_bytes: usize,
     allow_make_active_buffer_in_reclaimer: bool,
     in_flight: usize,
     restore_in_progress: bool,
@@ -150,6 +151,7 @@ struct MemtableManagerState {
 enum FlushCause {
     CapacityFull(Uuid),
     Manual,
+    MemoryShrink,
     Snapshot,
 }
 
@@ -434,17 +436,30 @@ impl MemtableManager {
         let _ = self.worker.lock().unwrap().take();
     }
 
+    pub(crate) fn validate_buffer_count(buffer_count: usize) -> Result<()> {
+        if buffer_count == 0 {
+            return Err(Error::InputError(
+                "memtable buffer count must be greater than 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn budget_bytes(memtable_capacity: usize, buffer_count: usize) -> Result<usize> {
+        Self::validate_buffer_count(buffer_count)?;
+        memtable_capacity
+            .checked_mul(buffer_count)
+            .filter(|&bytes| bytes <= i64::MAX as usize)
+            .ok_or_else(|| Error::InputError("memtable memory budget exceeds i64::MAX".to_string()))
+    }
+
     pub(crate) fn new(
         file_manager: Arc<FileManager>,
         lsm_tree: Arc<LSMTree>,
         options: MemtableManagerOptions,
     ) -> Result<Self> {
         let mut options = options;
-        if options.buffer_count == 0 {
-            return Err(Error::IoError(
-                "buffer_count must be greater than 0".to_string(),
-            ));
-        }
+        let total_budget = Self::budget_bytes(options.memtable_capacity, options.buffer_count)?;
         let adaptive_enabled = options.memtable_type == MemtableType::Adaptive;
         // `Adaptive` is a strategy: the concrete type starts as `Skiplist` and the controller
         // switches it at runtime via `switch_memtable_type`.
@@ -453,12 +468,10 @@ impl MemtableManager {
             adaptive_enabled,
             concrete_memtable_type,
         ));
-        let total_budget =
-            (options.buffer_count as u64).saturating_mul(options.memtable_capacity as u64);
-        let total_budget = total_budget.min(i64::MAX as u64) as i64;
         let state = MemtableManagerState {
             memtable_type: concrete_memtable_type,
-            budget: total_budget,
+            total_budget,
+            reserved_bytes: 0,
             allow_make_active_buffer_in_reclaimer: true,
             in_flight: 0,
             restore_in_progress: false,
@@ -487,10 +500,10 @@ impl MemtableManager {
             .db_lifecycle
             .unwrap_or_else(|| Arc::new(DbLifecycle::new_open()));
         let reclaimer = Self::make_reclaimer(
-            Arc::clone(&state),
-            Arc::clone(&buffer_ready),
-            Arc::clone(&db_state),
-            Arc::clone(&schema_manager),
+            &state,
+            &buffer_ready,
+            &db_state,
+            &schema_manager,
             options.memtable_capacity,
         );
         let vlog_store = options.vlog_store.unwrap_or_else(|| {
@@ -529,7 +542,6 @@ impl MemtableManager {
             vlog_store,
             schema_manager,
             memtable_capacity: options.memtable_capacity,
-            total_budget,
             reclaimer,
             write_stall_limit: options.write_stall_limit,
             flush_tx: Mutex::new(Some(flush_tx)),
@@ -546,6 +558,40 @@ impl MemtableManager {
 
     pub(crate) fn db_state(&self) -> Arc<DbStateHandle> {
         Arc::clone(&self.db_state)
+    }
+
+    /// Apply the validated limit before rotation so a replacement respects the new budget.
+    pub(crate) fn set_memory_budget(&self, budget_bytes: usize) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let old_budget = state.total_budget;
+        state.total_budget = budget_bytes;
+        if budget_bytes > old_budget {
+            // Writers may be waiting for a replacement even though no more buffers are
+            // about to be reclaimed, e.g. when a reader pins the previous memtable.
+            if state.allow_make_active_buffer_in_reclaimer {
+                self.make_regular_active_buffer(&mut state);
+            }
+            self.buffer_ready.notify_all();
+        } else if budget_bytes < old_budget {
+            drop(state);
+            let _rotation_guard = self.rotation_lock.lock().unwrap();
+            if self.db_state.load().active.as_ref().is_some_and(|active| {
+                active
+                    .read()
+                    .unwrap()
+                    .readable_memtable()
+                    .is_some_and(|mt| !mt.is_empty())
+            }) {
+                self.flush_active_with_auto_snapshot(FlushCause::MemoryShrink)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the configured byte budget and the capacity charged to live buffers.
+    pub(crate) fn memory_usage(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap();
+        (state.total_budget, state.reserved_bytes)
     }
 
     /// Records `count` writes for adaptive memtable type evaluation. Returns a
@@ -675,17 +721,7 @@ impl MemtableManager {
             let snapshot = self.db_state.load();
             let Some(active) = snapshot.active.as_ref() else {
                 drop(db_state_guard);
-                let memtable_type = state.memtable_type;
-                Self::make_active_buffer(
-                    &mut state,
-                    &self.db_state,
-                    &self.schema_manager,
-                    self.memtable_capacity,
-                    memtable_type,
-                    &self.reclaimer,
-                    self.total_budget,
-                    false,
-                );
+                self.make_regular_active_buffer(&mut state);
                 return Ok(());
             };
             let mut active = active.write().unwrap();
@@ -737,17 +773,7 @@ impl MemtableManager {
 
     pub(crate) fn open(&self) -> Result<()> {
         let mut state = self.state.lock().unwrap();
-        let memtable_type = state.memtable_type;
-        Self::make_active_buffer(
-            &mut state,
-            &self.db_state,
-            &self.schema_manager,
-            self.memtable_capacity,
-            memtable_type,
-            &self.reclaimer,
-            self.total_budget,
-            false,
-        );
+        self.make_regular_active_buffer(&mut state);
         if self.db_state.load().active.is_none() {
             return Err(InvalidState(
                 "failed to allocate initial active memtable".to_string(),
@@ -1041,9 +1067,21 @@ impl MemtableManager {
         })
     }
 
+    fn make_regular_active_buffer(&self, state: &mut MemtableManagerState) {
+        let memtable_type = state.memtable_type;
+        Self::make_active_buffer(
+            state,
+            &self.db_state,
+            &self.schema_manager,
+            self.memtable_capacity,
+            memtable_type,
+            &self.reclaimer,
+            false,
+        );
+    }
+
     /// Makes an active memtable from a free buffer if none exists.
     /// Assumes the caller holds the lock on the state.
-    #[allow(clippy::too_many_arguments)]
     fn make_active_buffer(
         state: &mut MemtableManagerState,
         db_state: &Arc<DbStateHandle>,
@@ -1051,20 +1089,20 @@ impl MemtableManager {
         memtable_capacity: usize,
         memtable_type: MemtableType,
         reclaimer: &MemtableReclaimer,
-        total_budget: i64,
         allow_overcommit: bool,
     ) {
         let _guard = db_state.lock();
         let snapshot = db_state.load();
-        let budget_need = (memtable_capacity as u64).min(i64::MAX as u64) as i64;
         if snapshot.active.is_none() {
-            let has_budget = state.budget >= budget_need;
+            let Some(reserved_bytes) = state.reserved_bytes.checked_add(memtable_capacity) else {
+                return;
+            };
             let can_overcommit =
-                allow_overcommit && budget_need > total_budget && state.in_flight == 0;
-            if !has_budget && !can_overcommit {
+                allow_overcommit && memtable_capacity > state.total_budget && state.in_flight == 0;
+            if reserved_bytes > state.total_budget && !can_overcommit {
                 return;
             }
-            state.budget -= budget_need;
+            state.reserved_bytes = reserved_bytes;
             let memtable_id = Uuid::new_v4();
             let schema = schema_manager.latest_schema();
             let active_schema = Arc::clone(&schema);
@@ -1116,48 +1154,39 @@ impl MemtableManager {
         }
     }
 
-    /// Creates a memtable reclaimer closure.
-    /// The reclaimer adds the returned buffer size back to the free budget
-    /// and attempts to create a new active memtable if none exists.
+    /// Release the buffer reservation and replenish a missing active memtable.
     fn make_reclaimer(
-        state: Arc<Mutex<MemtableManagerState>>,
-        buffer_ready: Arc<Condvar>,
-        db_state: Arc<DbStateHandle>,
-        schema_manager: Arc<SchemaManager>,
+        state: &Arc<Mutex<MemtableManagerState>>,
+        buffer_ready: &Arc<Condvar>,
+        db_state: &Arc<DbStateHandle>,
+        schema_manager: &Arc<SchemaManager>,
         memtable_capacity: usize,
     ) -> MemtableReclaimer {
-        let state = Arc::downgrade(&state);
-        let buffer_ready = Arc::downgrade(&buffer_ready);
-        let db_state = Arc::downgrade(&db_state);
-        let schema_manager = Arc::downgrade(&schema_manager);
+        let state = Arc::downgrade(state);
+        let buffer_ready = Arc::downgrade(buffer_ready);
+        let db_state = Arc::downgrade(db_state);
+        let schema_manager = Arc::downgrade(schema_manager);
         Arc::new(move |returned| {
-            // upgrade weak references
-            let Some(state) = state.upgrade() else {
+            let (Some(state), Some(buffer_ready)) = (state.upgrade(), buffer_ready.upgrade())
+            else {
                 return;
             };
-            let Some(buffer_ready) = buffer_ready.upgrade() else {
-                return;
-            };
-            let Some(db_state) = db_state.upgrade() else {
-                return;
-            };
-            let Some(schema_manager) = schema_manager.upgrade() else {
+            let (Some(db_state), Some(schema_manager)) =
+                (db_state.upgrade(), schema_manager.upgrade())
+            else {
                 return;
             };
             let mut guard = state.lock().unwrap();
-            let returned_budget = returned.min(i64::MAX as u64) as i64;
-            guard.budget = guard.budget.saturating_add(returned_budget);
-            let memtable_type = guard.memtable_type;
-            // Reuse the same reclaimer since it captures only shared state.
-            let reclaimer = Self::make_reclaimer(
-                Arc::clone(&state),
-                Arc::clone(&buffer_ready),
-                Arc::clone(&db_state),
-                Arc::clone(&schema_manager),
-                memtable_capacity,
-            );
-            // try to make a new active buffer
-            if guard.allow_make_active_buffer_in_reclaimer {
+            guard.reserved_bytes -= returned as usize;
+            if guard.allow_make_active_buffer_in_reclaimer && db_state.load().active.is_none() {
+                let memtable_type = guard.memtable_type;
+                let reclaimer = Self::make_reclaimer(
+                    &state,
+                    &buffer_ready,
+                    &db_state,
+                    &schema_manager,
+                    memtable_capacity,
+                );
                 Self::make_active_buffer(
                     &mut guard,
                     &db_state,
@@ -1165,11 +1194,9 @@ impl MemtableManager {
                     memtable_capacity,
                     memtable_type,
                     &reclaimer,
-                    (memtable_capacity as u64).min(i64::MAX as u64) as i64,
                     false,
                 );
             }
-            // notify waiters
             buffer_ready.notify_all();
         })
     }
@@ -1474,12 +1501,12 @@ impl MemtableManager {
                     capacity,
                     MemtableType::Vec,
                     &self.reclaimer,
-                    self.total_budget,
                     true,
                 );
                 if self.db_state.load().active.is_some() {
                     return Ok(true);
                 }
+                // The caller may itself hold a snapshot pinning flushed buffers.
                 if state.in_flight == 0 {
                     return Err(InvalidState(
                         "failed to allocate special active vec memtable".to_string(),
@@ -1490,10 +1517,12 @@ impl MemtableManager {
             }
         })();
 
-        // A failed or cancelled special allocation must not permanently suppress normal buffer
-        // recreation by the reclaimer.
+        // Reclaim or budget growth may have deferred normal allocation during this attempt.
         let mut state = self.state.lock().unwrap();
         state.allow_make_active_buffer_in_reclaimer = true;
+        if self.db_state.load().active.is_none() && self.db_lifecycle.ensure_open().is_ok() {
+            self.make_regular_active_buffer(&mut state);
+        }
         self.buffer_ready.notify_all();
         drop(state);
         result
@@ -1647,7 +1676,8 @@ impl MemtableManager {
                 truncation_cursors: None,
                 wal_checkpoint_id: 0,
                 wal_volume: None,
-                force_full: false,
+                // An incremental active snapshot would keep the buffer we need to release.
+                force_full: cause == FlushCause::MemoryShrink,
             });
         let auto_snapshot_id = auto_snapshot
             .as_ref()
@@ -1849,17 +1879,7 @@ impl MemtableManager {
                 to_flush.memtable.as_ref(),
                 self.memtable_capacity,
             );
-            let memtable_type = state.memtable_type;
-            Self::make_active_buffer(
-                &mut state,
-                &self.db_state,
-                &self.schema_manager,
-                self.memtable_capacity,
-                memtable_type,
-                &self.reclaimer,
-                self.total_budget,
-                false,
-            );
+            self.make_regular_active_buffer(&mut state);
             flushed_id = Some(to_flush.id);
             state.in_flight += 1;
             FlushJob {

@@ -3,8 +3,8 @@ use crate::{Config, VolumeDescriptor, VolumeUsageKind};
 use size::Size;
 use std::sync::Arc;
 
-use crate::cache::MockCache;
 use crate::cache::{BlockCache, BlockCacheKey, BlockCacheKind, CachedBlock, ScanHotBlockRegistry};
+use crate::cache::{CacheHandle, MockCache};
 use crate::file::FileSystemRegistry;
 use crate::sst::iterator::{SSTIterator, SSTIteratorOptions};
 use crate::sst::writer::{SSTWriter, SSTWriterOptions};
@@ -193,6 +193,20 @@ fn hybrid_block_cache_usage_tracks_memory_tier_entries() {
         CachedBlock::ParquetBlock(Bytes::from_static(b"hybrid")),
     );
     assert_eq!(block_cache_usage_sample(db_id, "data"), 6.0);
+    cache.resize(8 * 1024 * 1024).unwrap();
+    assert_eq!(cache.memory_usage(), 6);
+    assert!(cache.get(&key).is_some());
+    cache.resize(0).unwrap();
+    cache.insert(
+        key,
+        CachedBlock::ParquetBlock(Bytes::from_static(b"ignored")),
+    );
+    assert!(cache.get(&key).is_none());
+    assert_eq!(cache.memory_usage(), 0);
+    assert_eq!(block_cache_usage_sample(db_id, "data"), 0.0);
+    cache.resize(4 * 1024 * 1024).unwrap();
+    cache.insert(key, CachedBlock::ParquetBlock(Bytes::from_static(b"back")));
+    assert_eq!(cache.memory_usage(), 4);
     cache.remove(&key);
     assert_eq!(block_cache_usage_sample(db_id, "data"), 0.0);
     drop(cache);

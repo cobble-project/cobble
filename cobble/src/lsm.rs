@@ -508,7 +508,10 @@ impl LSMTree {
     }
 
     pub(crate) fn block_cache(&self) -> Option<BlockCache> {
-        self.block_cache.clone()
+        self.block_cache
+            .as_ref()
+            .filter(|cache| cache.enabled())
+            .cloned()
     }
 
     pub(crate) fn cache_namespace(&self) -> u64 {
@@ -1315,7 +1318,8 @@ impl LSMTree {
         let selected_columns = (!schema_aware)
             .then(|| selected_columns.map(|columns| columns.to_vec()))
             .flatten();
-        let preload_scan_cursor_block = preload_scan_cursor_block && self.block_cache.is_some();
+        let block_cache = self.block_cache();
+        let preload_scan_cursor_block = preload_scan_cursor_block && block_cache.is_some();
         let read_metadata_cache_mode = self.sst_read_metadata_cache_mode;
         let pinned_metadata_max_level = self.sst_pinned_metadata_max_level;
         let pin_metadata_partitions = self.sst_pinned_metadata_partitions_enabled;
@@ -1360,7 +1364,7 @@ impl LSMTree {
         let exclusive_upper_bound = encoded_end.map(Bytes::copy_from_slice);
         for run in runs {
             let file_manager = Arc::clone(file_manager);
-            let block_cache = self.block_cache.clone();
+            let block_cache = block_cache.clone();
             let sst_metrics = Arc::clone(&self.sst_metrics);
             let cache_namespace = bucket_scoped_cache_namespace(self.cache_namespace, bucket);
             let target_schema = Arc::clone(&target_schema);
@@ -1576,7 +1580,7 @@ impl LSMTree {
                 cache_namespace: self.cache_namespace,
                 ..SSTIteratorOptions::default()
             },
-            self.block_cache.clone(),
+            self.block_cache(),
             &keys,
             &data_cache_namespaces,
         )?;
@@ -1652,7 +1656,7 @@ impl LSMTree {
                     cache_namespace,
                     ..SSTIteratorOptions::default()
                 },
-                self.block_cache.clone(),
+                self.block_cache(),
                 encoded_key,
             )?,
             DataFileType::Parquet => {
@@ -1664,7 +1668,7 @@ impl LSMTree {
                 let mut iter = ParquetIterator::from_data_file_with_options(
                     Box::new(reader),
                     file.as_ref(),
-                    self.block_cache.clone(),
+                    self.block_cache(),
                     parquet_read_columns,
                     crate::parquet::ParquetIteratorOptions {
                         cache_namespace,

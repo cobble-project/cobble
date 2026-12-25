@@ -210,6 +210,17 @@ impl Table {
         self.db.metrics()
     }
 
+    /// Adjust limits for the entire backing DB, including other tables sharing it.
+    /// Finish reads, writes and scans first; see [Db::reconfigure_memory].
+    pub fn reconfigure_memory(&self, budget: cobble::MemoryBudget) -> Result<()> {
+        Ok(self.db.reconfigure_memory(budget)?)
+    }
+
+    /// Current memory targets and usage for the entire backing DB.
+    pub fn memory_usage(&self) -> cobble::MemoryUsage {
+        self.db.memory_usage()
+    }
+
     /// Start building one primary key in schema order.
     pub fn key_builder(&self) -> TableKeyBuilder {
         TableKeyBuilder {

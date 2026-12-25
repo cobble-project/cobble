@@ -614,7 +614,13 @@ impl Db {
             self.preflight_switch_to_snapshot(snapshot_id, resolver.as_ref().map(Arc::clone))?;
         }
 
-        let config = self.config.clone();
+        let budget = *self.memory_budget.get_mut().unwrap();
+        let mut config = self.config.clone();
+        config.memtable_buffer_count = budget.memtable_buffer_count;
+        // Hybrid disk placement and reservation depend on the original cache capacity.
+        if !config.block_cache_hybrid_enabled {
+            config.block_cache_size = budget.block_cache_size;
+        }
         let db_id = self.id.clone();
         let governance = self.db_governance.as_ref().map(Arc::clone);
         self.close()?;
@@ -642,6 +648,7 @@ impl Db {
             allocator_floors,
             transforms,
         )?;
+        replacement.reconfigure_memory(budget)?;
         *self = replacement;
         Ok(())
     }

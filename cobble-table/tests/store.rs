@@ -1,4 +1,6 @@
-use cobble::{Config, ImportStorageMode, RescaleOptions, VolumeDescriptor, VolumeUsageKind};
+use cobble::{
+    Config, ImportStorageMode, MemoryBudget, RescaleOptions, VolumeDescriptor, VolumeUsageKind,
+};
 use cobble_table::catalog::{
     Catalog, FileCatalog, FileCatalogConfig, SchemaChange, TableIdentifier,
 };
@@ -348,7 +350,12 @@ fn store_snapshots_restore_all_tables_and_require_released_handles() {
             .unwrap(),
     );
     let projection = left.project_by_names(&["value"]).unwrap();
-    let scanner = projection.scan(left_key.bucket()).unwrap();
+    let budget = MemoryBudget::from_bytes(0, 1).unwrap();
+    left.reconfigure_memory(budget).unwrap();
+    assert_eq!(store.memory_usage().budget, budget);
+    assert_eq!(right.memory_usage().budget, budget);
+    let mut scanner = projection.scan(left_key.bucket()).unwrap();
+    assert_eq!(scanner.next().unwrap().unwrap(), vec![Value::Int64(99)]);
 
     // Each independently owned handle blocks a restart before it can change the store.
     assert_handles_live(store.switch_to_snapshot(first.snapshot_id));
@@ -367,6 +374,7 @@ fn store_snapshots_restore_all_tables_and_require_released_handles() {
     assert_handles_live(store.switch_to_snapshot(first.snapshot_id));
     drop(scanner);
     store.switch_to_snapshot(first.snapshot_id).unwrap();
+    assert_eq!(store.memory_usage().budget, budget);
     {
         let left = store.open_materialized_table(&evolved).unwrap();
         let right = store.open_table("right").unwrap();
@@ -382,6 +390,7 @@ fn store_snapshots_restore_all_tables_and_require_released_handles() {
         assert!(store.open_table("later").is_err());
     }
     store.switch_to_snapshot(checkpoint.snapshot_id).unwrap();
+    assert_eq!(store.memory_usage().budget, budget);
     let left = store.open_materialized_table(&evolved).unwrap();
     assert_eq!(left.schema(), evolved.schema());
     assert_eq!(
@@ -399,6 +408,14 @@ fn store_snapshots_restore_all_tables_and_require_released_handles() {
         .db_id("shared")
         .resume_from_snapshot(checkpoint.snapshot_id)
         .unwrap();
+    assert_eq!(
+        store.memory_usage().budget.block_cache_size,
+        config.block_cache_size
+    );
+    assert_eq!(
+        store.memory_usage().budget.memtable_buffer_count,
+        config.memtable_buffer_count
+    );
     let left = store.open_materialized_table(&evolved).unwrap();
     let right = store.open_table("right").unwrap();
     assert_eq!(left.schema(), evolved.schema());

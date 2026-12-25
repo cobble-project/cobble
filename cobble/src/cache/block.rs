@@ -11,7 +11,7 @@ use metrics::{Gauge, gauge};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{io::Read, io::Write, path::PathBuf};
 use url::Url;
 
@@ -116,19 +116,61 @@ impl EventListener for BlockCacheUsageListener {
     }
 }
 
-struct MeteredBlockCache {
-    inner: BlockCache,
+pub(crate) struct MeteredBlockCache {
+    inner: FoyerCache<BlockCacheKey, CachedBlock>,
+    enabled: AtomicBool,
     usage: Arc<BlockCacheUsage>,
 }
 
+impl MeteredBlockCache {
+    pub(crate) fn memory_usage(&self) -> usize {
+        self.inner.usage()
+    }
+
+    pub(crate) fn resize(&self, capacity: usize) -> Result<()> {
+        // Stop admissions before eviction. Existing iterators may still hold this handle.
+        if capacity != 0 {
+            self.inner.resize(capacity)?;
+            self.enabled.store(true, Ordering::Release);
+            return Ok(());
+        }
+        self.enabled.store(false, Ordering::Release);
+        self.inner.resize(0).inspect_err(|_| {
+            self.enabled.store(true, Ordering::Release);
+        })
+    }
+}
+
 impl CacheHandle<BlockCacheKey, CachedBlock> for MeteredBlockCache {
+    fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
     fn get(&self, key: &BlockCacheKey) -> Option<CachedBlock> {
-        self.inner.get(key)
+        // Only hybrid reads can populate the memory tier on a miss.
+        if !self.inner.is_hybrid() {
+            return self.inner.get(key);
+        }
+        if !self.enabled() {
+            return None;
+        }
+        let value = self.inner.get(key);
+        if value.is_some() && !self.enabled() {
+            self.inner.remove(key);
+        }
+        value
     }
 
     fn insert(&self, key: BlockCacheKey, value: CachedBlock) {
+        if !self.enabled() {
+            return;
+        }
         self.usage.add(&key, value.size_in_bytes() as u64);
         self.inner.insert(key, value);
+        // Foyer can admit a block even at zero capacity if this insert raced eviction.
+        if !self.enabled() {
+            self.inner.remove(&key);
+        }
     }
 
     fn remove(&self, key: &BlockCacheKey) {
@@ -444,12 +486,7 @@ pub(crate) fn new_block_cache_with_config(
     db_id: &str,
     memory_capacity: usize,
     selected_plan: Option<&HybridCacheVolumePlan>,
-) -> Result<BlockCache> {
-    if memory_capacity == 0 {
-        return Err(Error::ConfigError(
-            "block cache size must be greater than 0".to_string(),
-        ));
-    }
+) -> Result<Arc<MeteredBlockCache>> {
     let usage = Arc::new(BlockCacheUsage::new(db_id));
     let listener = Arc::new(BlockCacheUsageListener {
         usage: Arc::clone(&usage),
@@ -459,27 +496,24 @@ pub(crate) fn new_block_cache_with_config(
     } else {
         config.resolve_hybrid_cache_volume_plan(memory_capacity)?
     };
-    let Some(plan) = plan else {
-        let cache = FoyerCache::new_with_event_listener(
+    let inner = if let Some(plan) = plan {
+        FoyerCache::new_hybrid_with_event_listener(
+            memory_capacity,
+            plan.disk_capacity_bytes,
+            build_hybrid_cache_dir(&plan.base_dir, db_id)?,
+            |_, value: &CachedBlock| value.size_in_bytes(),
+            Some(listener),
+        )?
+    } else {
+        FoyerCache::new_with_event_listener(
             memory_capacity,
             |_, value: &CachedBlock| value.size_in_bytes(),
             Some(listener),
-        );
-        return Ok(Arc::new(MeteredBlockCache {
-            inner: Arc::new(cache),
-            usage,
-        }));
+        )
     };
-    let cache_dir = build_hybrid_cache_dir(&plan.base_dir, db_id)?;
-    let hybrid = FoyerCache::new_hybrid_with_event_listener(
-        memory_capacity,
-        plan.disk_capacity_bytes,
-        cache_dir,
-        |_, value: &CachedBlock| value.size_in_bytes(),
-        Some(listener),
-    )?;
     Ok(Arc::new(MeteredBlockCache {
-        inner: Arc::new(hybrid),
+        inner,
+        enabled: AtomicBool::new(memory_capacity != 0),
         usage,
     }))
 }
