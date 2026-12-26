@@ -43,11 +43,6 @@ public final class Table extends NativeObject {
                 public int read(int bucket, ByteBuffer ioBuffer, int keyLength) {
                     return getEncodedDirectNative(nativeHandle, bucket, ioBuffer, keyLength);
                 }
-
-                @Override
-                public ByteBuffer takeOverflowBuffer() {
-                    return takeDirectOverflowNative();
-                }
             };
 
     private static void initializeDirectBufferPool(long handle) {
@@ -62,8 +57,6 @@ public final class Table extends NativeObject {
             long handle, int bucket, ByteBuffer ioBuffer, int keyLength);
 
     private static native int multiGetEncodedDirectNative(long handle, ByteBuffer ioBuffer);
-
-    private static native ByteBuffer takeDirectOverflowNative();
 
     private Table(long nativeHandle, String name, OpenInfo openInfo) {
         super(nativeHandle);
@@ -383,11 +376,6 @@ public final class Table extends NativeObject {
                     public int read(ByteBuffer io) {
                         return multiGetEncodedDirectNative(nativeHandle, io);
                     }
-
-                    @Override
-                    public ByteBuffer takeOverflowBuffer() {
-                        return takeDirectOverflowNative();
-                    }
                 },
                 buckets,
                 keys,
@@ -408,11 +396,6 @@ public final class Table extends NativeObject {
                     @Override
                     public int read(ByteBuffer io) {
                         return multiGetEncodedDirectNative(nativeHandle, io);
-                    }
-
-                    @Override
-                    public ByteBuffer takeOverflowBuffer() {
-                        return takeDirectOverflowNative();
                     }
                 },
                 buckets,

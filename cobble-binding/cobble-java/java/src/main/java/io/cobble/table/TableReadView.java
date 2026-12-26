@@ -19,10 +19,6 @@ final class TableReadView extends NativeObject {
         return multiGetEncodedDirectNative(nativeHandle, buffer);
     }
 
-    ByteBuffer takeDirectOverflowBuffer() {
-        return takeDirectOverflowNative();
-    }
-
     DirectScanCursor scan(int bucket, byte[] startInclusive, byte[] endExclusive) {
         return openScanCursor(nativeHandle, bucket, startInclusive, endExclusive);
     }
@@ -40,8 +36,6 @@ final class TableReadView extends NativeObject {
             long nativeHandle, int bucket, ByteBuffer buffer, int keyLength);
 
     private static native int multiGetEncodedDirectNative(long nativeHandle, ByteBuffer buffer);
-
-    private static native ByteBuffer takeDirectOverflowNative();
 
     private static native DirectScanCursor openScanCursor(
             long nativeHandle, int bucket, byte[] startInclusive, byte[] endExclusive);

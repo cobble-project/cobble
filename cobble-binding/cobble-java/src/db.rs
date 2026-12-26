@@ -6,9 +6,8 @@ use crate::util::{
     decode_bucket_ranges, decode_java_bytes, decode_java_string, decode_multi_get_keys,
     decode_optional_bucket_ranges, decode_packed_multi_get_keys, decode_recovery_mode, decode_u16,
     decode_u32, decode_u64_from_jlong, import_storage_mode, parse_config_json,
-    take_last_overflow_direct_buffer, take_owned_overflow_direct_buffer, throw_illegal_argument,
-    throw_illegal_state, to_java_optional_bytes_2d, to_java_optional_bytes_3d,
-    to_java_string_or_throw, write_payload_to_io_or_cached_overflow,
+    throw_illegal_argument, throw_illegal_state, to_java_optional_bytes_2d,
+    to_java_optional_bytes_3d, to_java_string_or_throw, write_payload_to_io_or_cached_overflow,
 };
 use crate::write_options::write_options_from_handle_or_throw;
 use cobble_binding::ffi as cobble_ffi;
@@ -1276,34 +1275,6 @@ pub extern "system" fn Java_io_cobble_Db_getEncodedDirectWithOptions<'local>(
         }
     };
     encode_optional_columns_to_direct_buffer(&mut env, values, direct_addr, io_capacity)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_cobble_Db_takeOwnedOverflowNative(
-    mut env: JNIEnv,
-    _class: JClass,
-) -> jobject {
-    match take_owned_overflow_direct_buffer(&mut env) {
-        Ok(buffer) => buffer,
-        Err(error) => {
-            throw_illegal_state(&mut env, error);
-            std::ptr::null_mut()
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_cobble_Db_getLastDirectOverflowBuffer(
-    mut env: JNIEnv,
-    _class: JClass,
-) -> jobject {
-    match take_last_overflow_direct_buffer(&mut env) {
-        Ok(obj) => obj,
-        Err(err) => {
-            throw_illegal_state(&mut env, err);
-            std::ptr::null_mut()
-        }
-    }
 }
 
 #[unsafe(no_mangle)]

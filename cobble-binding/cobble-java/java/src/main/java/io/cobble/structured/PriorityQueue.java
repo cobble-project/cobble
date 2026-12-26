@@ -365,8 +365,7 @@ public final class PriorityQueue extends NativeObject {
                 return null;
             }
             ByteBuffer resultBuffer =
-                    DirectIoUtils.resolveEncodedBuffer(
-                            pooled, encodedLength, PriorityQueue::getLastDirectOverflowBuffer);
+                    DirectIoUtils.resolveOwnedOverflowBuffer(pooled, encodedLength);
             int decodedLength = Math.abs(encodedLength);
             if (resultBuffer == pooled) {
                 EncodedDirectResult result =
@@ -377,9 +376,6 @@ public final class PriorityQueue extends NativeObject {
                 retained = true;
                 return result;
             }
-            // JNI overflow buffers are thread-local scratch space. Copy before returning a
-            // close-scoped Java view that may outlive the next JNI call on this thread.
-            resultBuffer = DirectIoUtils.copyDirectPrefix(resultBuffer, decodedLength);
             ownedResult = resultBuffer;
             ByteBuffer leasedBuffer = resultBuffer;
             EncodedDirectResult result =
@@ -471,8 +467,6 @@ public final class PriorityQueue extends NativeObject {
             ByteBuffer ioOwner,
             long ioAddress,
             int ioCapacity);
-
-    static native ByteBuffer getLastDirectOverflowBuffer();
 
     /** One queue item returned by the heap-array-backed peek/poll APIs. */
     public static final class Entry {

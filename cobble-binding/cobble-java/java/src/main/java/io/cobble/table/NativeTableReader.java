@@ -32,11 +32,6 @@ final class NativeTableReader extends NativeObject {
                 public int read(int bucket, ByteBuffer ioBuffer, int keyLength) {
                     return view.getEncodedDirect(bucket, ioBuffer, keyLength, state.readOptions);
                 }
-
-                @Override
-                public ByteBuffer takeOverflowBuffer() {
-                    return view.takeDirectOverflowBuffer();
-                }
             };
 
     private NativeTableReader(long nativeHandle, String name, Config config) {
@@ -171,11 +166,6 @@ final class NativeTableReader extends NativeObject {
                     @Override
                     public int read(ByteBuffer io) {
                         return current.multiGetEncodedDirect(io, currentState.readOptions);
-                    }
-
-                    @Override
-                    public ByteBuffer takeOverflowBuffer() {
-                        return current.takeDirectOverflowBuffer();
                     }
                 },
                 buckets,

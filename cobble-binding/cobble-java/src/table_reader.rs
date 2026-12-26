@@ -3,7 +3,7 @@ use crate::scan::{
     ScanCursorHandle, decode_scan_open_bounds_args, scan_options_from_handle_or_throw,
 };
 use crate::table::table_open_response;
-use crate::table_direct::{encode_direct_get, encode_direct_multi_get, take_direct_overflow};
+use crate::table_direct::{encode_direct_get, encode_direct_multi_get};
 use crate::util::{
     decode_java_string, parse_config_json, throw_illegal_argument, throw_illegal_state,
 };
@@ -269,14 +269,6 @@ pub extern "system" fn Java_io_cobble_table_TableReaderView_getEncodedDirectNati
     encode_direct_get(&mut env, bucket, buffer, key_length, |bucket, key| {
         view.get(bucket, key, options.read_options())
     })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_cobble_table_TableReaderView_takeDirectOverflowNative(
-    mut env: JNIEnv,
-    _class: JClass,
-) -> jobject {
-    take_direct_overflow(&mut env)
 }
 
 #[unsafe(no_mangle)]

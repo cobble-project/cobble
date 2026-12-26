@@ -4,13 +4,13 @@ use crate::db::{
 };
 use crate::table::table_handle_from_handle_or_throw;
 use crate::util::{
-    decode_packed_multi_get_keys, decode_u16, take_owned_overflow_direct_buffer,
-    throw_illegal_argument, throw_illegal_state, write_payload_to_io_or_cached_overflow,
+    decode_packed_multi_get_keys, decode_u16, throw_illegal_argument, throw_illegal_state,
+    write_payload_to_io_or_cached_overflow,
 };
 use bytes::Bytes;
 use jni::JNIEnv;
 use jni::objects::{JByteBuffer, JClass};
-use jni::sys::{jint, jintArray, jlong, jobject};
+use jni::sys::{jint, jintArray, jlong};
 use std::fmt::Display;
 
 pub(crate) fn encode_direct_multi_get<E>(
@@ -106,16 +106,6 @@ where
     }
 }
 
-pub(crate) fn take_direct_overflow(env: &mut JNIEnv) -> jobject {
-    match take_owned_overflow_direct_buffer(env) {
-        Ok(buffer) => buffer,
-        Err(error) => {
-            throw_illegal_state(env, error);
-            std::ptr::null_mut()
-        }
-    }
-}
-
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_cobble_table_Table_directBufferPoolConfigNative(
     mut env: JNIEnv,
@@ -162,12 +152,4 @@ pub extern "system" fn Java_io_cobble_table_Table_multiGetEncodedDirectNative(
         return 0;
     };
     encode_direct_multi_get(&mut env, buffer, |keys| table.access().multi_get(keys))
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_cobble_table_Table_takeDirectOverflowNative(
-    mut env: JNIEnv,
-    _class: JClass,
-) -> jobject {
-    take_direct_overflow(&mut env)
 }

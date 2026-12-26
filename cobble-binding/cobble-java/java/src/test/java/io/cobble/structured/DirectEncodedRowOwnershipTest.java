@@ -50,10 +50,12 @@ class DirectEncodedRowOwnershipTest {
                         assertNotNull(owner.get());
                         assertTrue(owner.get().isDirect());
 
-                        // Exercise the reusable JNI overflow scratch and pooled buffer while
-                        // keeping the first row's separate, Java-owned overflow copy open.
+                        // A nested read must not reuse a live row's buffer.
+                        ByteBuffer nestedOwner;
                         try (DirectEncodedRow other =
                                 db.getDirectEncodedRowWithOptions(0, otherKey, options)) {
+                            nestedOwner = ownerReference(other).get();
+                            assertNotSame(owner.get(), nestedOwner);
                             assertArrayEquals(element, other.decodeBytesColumn(0, this::readAll));
                         }
                         System.gc();
@@ -92,14 +94,13 @@ class DirectEncodedRowOwnershipTest {
                                                         })));
                         assertFalse(Thread.holdsLock(owner.get()));
                         assertArrayEquals(bytes, row.decodeBytesColumn(0, this::readAll));
-                        ByteBuffer scratch = Db.getLastDirectOverflowBuffer();
-                        assertNotSame(scratch, owner.get(), "structured rows keep stable copies");
                         row.close();
                         row.close();
-                        assertSame(
-                                scratch,
-                                Db.getLastDirectOverflowBuffer(),
-                                "closing a copy must not replace the occupied native scratch slot");
+                        // First returned buffer wins; closing another lease cannot replace it.
+                        try (DirectEncodedRow reused =
+                                db.getDirectEncodedRowWithOptions(0, otherKey, options)) {
+                            assertSame(nestedOwner, ownerReference(reused).get());
+                        }
                     }
                 }
             }

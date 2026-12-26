@@ -15,7 +15,9 @@ public final class DirectColumns implements AutoCloseable {
         int read(int bucket, ByteBuffer ioBuffer, int keyLength);
 
         /** Transfers a stable Java-owned overflow buffer, never a reusable native slot. */
-        ByteBuffer takeOverflowBuffer();
+        default ByteBuffer takeOverflowBuffer() {
+            return DirectIoUtils.takeOverflowBuffer();
+        }
     }
 
     /** One native multi-get call over packed bucket/key pairs. */
@@ -23,7 +25,9 @@ public final class DirectColumns implements AutoCloseable {
         int read(ByteBuffer ioBuffer);
 
         /** Transfers a stable Java-owned overflow buffer for the duration of row decoding. */
-        ByteBuffer takeOverflowBuffer();
+        default ByteBuffer takeOverflowBuffer() {
+            return DirectIoUtils.takeOverflowBuffer();
+        }
     }
 
     /** Decodes a transient batch row into an owned value. */

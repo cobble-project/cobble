@@ -1273,8 +1273,7 @@ public final class Db extends NativeObject {
                 return null;
             }
             ByteBuffer resultBuffer =
-                    DirectIoUtils.resolveEncodedBuffer(
-                            ioBuffer, encodedLength, Db::getLastDirectOverflowBuffer);
+                    DirectIoUtils.resolveOwnedOverflowBuffer(ioBuffer, encodedLength);
             int decodedLength = Math.abs(encodedLength);
             if (resultBuffer == pooled) {
                 EncodedDirectResult result =
@@ -1285,11 +1284,6 @@ public final class Db extends NativeObject {
                                 () -> pool.release(pooled));
                 retained = true;
                 return result;
-            }
-            // JNI overflow buffers are thread-local scratch space. Copy before returning a
-            // close-scoped Java view that may outlive the next JNI call on this thread.
-            if (encodedLength < 0) {
-                resultBuffer = DirectIoUtils.copyDirectPrefix(resultBuffer, decodedLength);
             }
             ownedResult = resultBuffer;
             ByteBuffer leasedBuffer = resultBuffer;
@@ -1342,8 +1336,7 @@ public final class Db extends NativeObject {
                 return null;
             }
             ByteBuffer resultBuffer =
-                    DirectIoUtils.resolveEncodedBuffer(
-                            ioBuffer, encodedLength, Db::getLastDirectOverflowBuffer);
+                    DirectIoUtils.resolveOwnedOverflowBuffer(ioBuffer, encodedLength);
             int decodedLength = Math.abs(encodedLength);
             if (resultBuffer == pooled) {
                 EncodedDirectResult result =
@@ -1354,11 +1347,6 @@ public final class Db extends NativeObject {
                                 () -> pool.release(pooled));
                 retained = true;
                 return result;
-            }
-            // JNI overflow buffers are thread-local scratch space. Copy before returning a
-            // close-scoped Java view that may outlive the next JNI call on this thread.
-            if (encodedLength < 0) {
-                resultBuffer = DirectIoUtils.copyDirectPrefix(resultBuffer, decodedLength);
             }
             ownedResult = resultBuffer;
             ByteBuffer leasedBuffer = resultBuffer;
@@ -1404,6 +1392,9 @@ public final class Db extends NativeObject {
      * when every key is absent it carries {@code i32 num_keys} followed by a zero row length per
      * key. Format: {@code i32 num_keys}, then per key: {@code i32 row_payload_length} (0 = not
      * found) + row payload (same encoding as single structured get: tag 0=None, 1=Bytes, 2=List).
+     *
+     * <p>For a negative return value, take the overflow result on this thread via {@link
+     * DirectIoUtils#resolveOwnedOverflowBuffer(ByteBuffer, int)} before the next overflow read.
      *
      * @return encoded length (positive = in ioBuffer, negative = in overflow)
      */
@@ -1863,8 +1854,6 @@ public final class Db extends NativeObject {
             long resultAddress,
             int resultCapacity,
             long readOptionsHandle);
-
-    static native ByteBuffer getLastDirectOverflowBuffer();
 
     // typed scan
     private static native long openStructuredScanCursor(

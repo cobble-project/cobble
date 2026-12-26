@@ -44,27 +44,29 @@ public final class ScanCursor extends NativeObject implements Iterable<Row> {
         if (encodedLength == 0) {
             return null;
         }
-        ByteBuffer resultBuffer =
-                DirectIoUtils.resolveEncodedBuffer(
-                        ioBuffer, encodedLength, Db::getLastDirectOverflowBuffer);
-        DirectScanRow row = DirectScanRow.decode(resultBuffer, Math.abs(encodedLength));
-        ColumnValue[] values = new ColumnValue[row.getColumnCount()];
-        for (int i = 0; i < values.length; i++) {
-            switch (row.columnTag(i)) {
-                case 0:
-                    values[i] = null;
-                    break;
-                case 1:
-                    values[i] = ColumnValue.ofBytes(decodeBytes(row, i));
-                    break;
-                case 2:
-                    values[i] = ColumnValue.ofList(decodeList(row, i));
-                    break;
-                default:
-                    throw new IllegalStateException("unknown structured scan column tag");
+        ByteBuffer resultBuffer = DirectIoUtils.resolveOwnedOverflowBuffer(ioBuffer, encodedLength);
+        try {
+            DirectScanRow row = DirectScanRow.decode(resultBuffer, Math.abs(encodedLength));
+            ColumnValue[] values = new ColumnValue[row.getColumnCount()];
+            for (int i = 0; i < values.length; i++) {
+                switch (row.columnTag(i)) {
+                    case 0:
+                        values[i] = null;
+                        break;
+                    case 1:
+                        values[i] = ColumnValue.ofBytes(decodeBytes(row, i));
+                        break;
+                    case 2:
+                        values[i] = ColumnValue.ofList(decodeList(row, i));
+                        break;
+                    default:
+                        throw new IllegalStateException("unknown structured scan column tag");
+                }
             }
+            return new Row(row.getBucket(), copyBytes(row.getKey()), values);
+        } finally {
+            if (resultBuffer != ioBuffer) DirectIoUtils.returnOverflowBuffer(resultBuffer);
         }
-        return new Row(row.getBucket(), copyBytes(row.getKey()), values);
     }
 
     @Override

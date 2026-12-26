@@ -65,11 +65,6 @@ public final class ReadOnlyTable implements AutoCloseable {
                                     keyLength,
                                     ReadOnlyTable.this.readOptions.getNativeHandle());
                         }
-
-                        @Override
-                        public ByteBuffer takeOverflowBuffer() {
-                            return takeDirectOverflowNative();
-                        }
                     };
         } catch (RuntimeException error) {
             if (scanOptions != null) scanOptions.close();
@@ -167,11 +162,6 @@ public final class ReadOnlyTable implements AutoCloseable {
                         return multiGetEncodedDirectNative(
                                 db.getNativeHandle(), io, readOptions.getNativeHandle());
                     }
-
-                    @Override
-                    public ByteBuffer takeOverflowBuffer() {
-                        return takeDirectOverflowNative();
-                    }
                 },
                 buckets,
                 keys,
@@ -226,6 +216,4 @@ public final class ReadOnlyTable implements AutoCloseable {
             long dbHandle, int bucket, ByteBuffer buffer, int keyLength, long options);
 
     static native int multiGetEncodedDirectNative(long dbHandle, ByteBuffer buffer, long options);
-
-    static native ByteBuffer takeDirectOverflowNative();
 }

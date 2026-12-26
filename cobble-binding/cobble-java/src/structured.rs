@@ -17,8 +17,7 @@ use crate::util::{
     decode_java_string, decode_multi_get_keys, decode_optional_bucket_ranges,
     decode_optional_java_string, decode_packed_multi_get_keys, decode_recovery_mode, decode_u16,
     decode_u64_from_jlong, import_storage_mode, new_object_array, object_array_class, object_class,
-    parse_config_json, take_last_overflow_direct_buffer, take_owned_overflow_direct_buffer,
-    throw_illegal_argument, throw_illegal_state, to_java_string_or_throw,
+    parse_config_json, throw_illegal_argument, throw_illegal_state, to_java_string_or_throw,
     write_payload_to_io_or_cached_overflow,
 };
 use bytes::Bytes;
@@ -914,22 +913,6 @@ pub extern "system" fn Java_io_cobble_structured_PriorityQueue_priorityQueuePoll
         Err(err) => {
             throw_illegal_state(&mut env, err);
             0
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_cobble_structured_PriorityQueue_getLastDirectOverflowBuffer<
-    'local,
->(
-    mut env: JNIEnv<'local>,
-    _class: JClass,
-) -> jobject {
-    match take_last_overflow_direct_buffer(&mut env) {
-        Ok(buffer) => buffer,
-        Err(err) => {
-            throw_illegal_state(&mut env, err);
-            std::ptr::null_mut()
         }
     }
 }
@@ -2334,34 +2317,6 @@ pub extern "system" fn Java_io_cobble_structured_Db_getEncodedDirectWithOptions<
         }
     };
     encode_structured_columns_to_direct_buffer(&mut env, values, direct_addr, io_capacity)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_cobble_structured_DirectScanCursor_takeOwnedOverflowNative(
-    mut env: JNIEnv,
-    _class: JClass,
-) -> jobject {
-    match take_owned_overflow_direct_buffer(&mut env) {
-        Ok(buffer) => buffer,
-        Err(error) => {
-            throw_illegal_state(&mut env, error);
-            std::ptr::null_mut()
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_cobble_structured_Db_getLastDirectOverflowBuffer(
-    mut env: JNIEnv,
-    _class: JClass,
-) -> jobject {
-    match take_last_overflow_direct_buffer(&mut env) {
-        Ok(obj) => obj,
-        Err(err) => {
-            throw_illegal_state(&mut env, err);
-            std::ptr::null_mut()
-        }
-    }
 }
 
 #[unsafe(no_mangle)]

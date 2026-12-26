@@ -57,23 +57,26 @@ public final class ScanCursor extends NativeObject implements Iterable<ScanCurso
             return null;
         }
         int payloadLength = Math.abs(encodedLength);
-        ByteBuffer resultBuffer =
-                DirectIoUtils.resolveEncodedBuffer(
-                        ioBuffer, encodedLength, Db::getLastDirectOverflowBuffer);
-        int bucket = resultBuffer.getInt(payloadLength - Integer.BYTES);
-        DirectScanEntry entry = DirectScanEntry.decode(resultBuffer, payloadLength - Integer.BYTES);
-        byte[] key = copyBytes(entry.getKey());
-        byte[][] columns = new byte[entry.size()][];
-        for (int i = 0; i < columns.length; i++) {
-            if (!entry.isNull(i)) {
-                try {
-                    columns[i] = entry.decodeColumn(i, ScanCursor::readInputStreamBytes);
-                } catch (IOException e) {
-                    throw new IllegalStateException("failed to decode scan column " + i, e);
+        ByteBuffer resultBuffer = DirectIoUtils.resolveOwnedOverflowBuffer(ioBuffer, encodedLength);
+        try {
+            int bucket = resultBuffer.getInt(payloadLength - Integer.BYTES);
+            DirectScanEntry entry =
+                    DirectScanEntry.decode(resultBuffer, payloadLength - Integer.BYTES);
+            byte[] key = copyBytes(entry.getKey());
+            byte[][] columns = new byte[entry.size()][];
+            for (int i = 0; i < columns.length; i++) {
+                if (!entry.isNull(i)) {
+                    try {
+                        columns[i] = entry.decodeColumn(i, ScanCursor::readInputStreamBytes);
+                    } catch (IOException e) {
+                        throw new IllegalStateException("failed to decode scan column " + i, e);
+                    }
                 }
             }
+            return new Entry(bucket, key, columns);
+        } finally {
+            if (resultBuffer != ioBuffer) DirectIoUtils.returnOverflowBuffer(resultBuffer);
         }
-        return new Entry(bucket, key, columns);
     }
 
     @Override

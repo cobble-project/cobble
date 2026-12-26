@@ -74,10 +74,7 @@ public final class DirectScanCursor extends NativeObject implements Iterable<Dir
 
     private ByteBuffer resultBuffer(int encodedLength) {
         if (encodedLength < 0) {
-            ByteBuffer overflow = takeOwnedOverflowNative();
-            if (overflow == null) {
-                throw new IllegalStateException("missing owned overflow direct buffer from JNI");
-            }
+            ByteBuffer overflow = DirectIoUtils.resolveOwnedOverflowBuffer(ioBuffer, encodedLength);
             ByteBuffer previous = ioBuffer;
             ioBuffer = overflow;
             releasePooledBuffer();
@@ -142,6 +139,4 @@ public final class DirectScanCursor extends NativeObject implements Iterable<Dir
 
     private static native int nextBatchDirectInternal(
             long nativeHandle, ByteBuffer ioOwner, long ioAddress, int ioCapacity, int maxRows);
-
-    private static native ByteBuffer takeOwnedOverflowNative();
 }

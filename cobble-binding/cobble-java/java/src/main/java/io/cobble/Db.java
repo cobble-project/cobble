@@ -807,9 +807,7 @@ public final class Db extends NativeObject {
         if (encodedLength == 0) {
             return null;
         }
-        ByteBuffer encoded =
-                DirectIoUtils.resolveEncodedBuffer(
-                        ioBuffer, encodedLength, Db::takeOwnedOverflowNative);
+        ByteBuffer encoded = DirectIoUtils.resolveOwnedOverflowBuffer(ioBuffer, encodedLength);
         int length = Math.abs(encodedLength);
         ByteBuffer view = encoded.duplicate();
         ((Buffer) view).clear();
@@ -824,12 +822,11 @@ public final class Db extends NativeObject {
      * key: {@code i32 bucket}, {@code i32 key_length}, {@code key_bytes}. Use {@link
      * #packMultiGetKeys(int[], byte[][])} to build this layout.
      *
-     * <p>The result payload (written to {@code ioBuffer} or the cached overflow buffer) has the
-     * same conventions as {@link #getEncodedDirectWithOptions}: positive return = payload in {@code
-     * ioBuffer}, negative = payload in overflow buffer (retrieve via {@link
-     * #getLastDirectOverflowBuffer()}). Unlike single-get, the payload is always non-empty: even
-     * when every key is absent it still carries {@code i32 num_keys} followed by a zero row length
-     * per key, so the return value is never 0.
+     * <p>A positive return value means the payload was written to {@code ioBuffer}. Unlike
+     * single-get, the payload is always non-empty, so the return value is never 0.
+     *
+     * <p>For a negative return value, take the overflow result on this thread via {@link
+     * DirectIoUtils#resolveOwnedOverflowBuffer(ByteBuffer, int)} before the next overflow read.
      *
      * <p>Result payload format: {@code i32 num_keys}, then per key: {@code i32 row_payload_length}
      * (0 = not found) followed by the row payload (same encoding as single-get: {@code i32
@@ -1055,8 +1052,7 @@ public final class Db extends NativeObject {
                 return null;
             }
             ByteBuffer resultBuffer =
-                    DirectIoUtils.resolveEncodedBuffer(
-                            ioBuffer, encodedLength, Db::takeOwnedOverflowNative);
+                    DirectIoUtils.resolveOwnedOverflowBuffer(ioBuffer, encodedLength);
             if (resultBuffer != pooled) ownedResult = resultBuffer;
             int decodedLength = Math.abs(encodedLength);
             if (resultBuffer == pooled) {
@@ -1119,8 +1115,7 @@ public final class Db extends NativeObject {
                 return null;
             }
             ByteBuffer resultBuffer =
-                    DirectIoUtils.resolveEncodedBuffer(
-                            ioBuffer, encodedLength, Db::takeOwnedOverflowNative);
+                    DirectIoUtils.resolveOwnedOverflowBuffer(ioBuffer, encodedLength);
             if (resultBuffer != pooled) ownedResult = resultBuffer;
             int decodedLength = Math.abs(encodedLength);
             if (resultBuffer == pooled) {
@@ -1760,10 +1755,6 @@ public final class Db extends NativeObject {
             long ioAddress,
             int ioCapacity,
             long readOptionsHandle);
-
-    static native ByteBuffer getLastDirectOverflowBuffer();
-
-    static native ByteBuffer takeOwnedOverflowNative();
 
     private static byte[] singleColumnOrNull(byte[][] columns) {
         if (columns == null) {

@@ -1,6 +1,6 @@
 use crate::read_options::read_options_from_handle_or_throw;
 use crate::scan::{ScanCursorHandle, decode_scan_open_bounds_args};
-use crate::table_direct::{encode_direct_get, take_direct_overflow};
+use crate::table_direct::encode_direct_get;
 use crate::util::{
     decode_java_bytes, decode_java_string, decode_multi_get_keys, decode_u16,
     decode_u64_from_jlong, parse_config_json, throw_illegal_argument, throw_illegal_state,
@@ -311,14 +311,6 @@ pub extern "system" fn Java_io_cobble_Reader_getEncodedDirectNative(
             reader.get_with_options(bucket, key, options.read_options())
         })
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_cobble_Reader_takeDirectOverflowNative(
-    mut env: JNIEnv,
-    _class: JClass,
-) -> jobject {
-    take_direct_overflow(&mut env)
 }
 
 #[unsafe(no_mangle)]

@@ -141,11 +141,6 @@ public final class Reader extends NativeObject {
                                 keyLength,
                                 options == null ? 0L : options.nativeHandle);
                     }
-
-                    @Override
-                    public ByteBuffer takeOverflowBuffer() {
-                        return takeDirectOverflowNative();
-                    }
                 },
                 bucket,
                 key);
@@ -274,8 +269,6 @@ public final class Reader extends NativeObject {
             ByteBuffer buffer,
             int keyLength,
             long readOptionsHandle);
-
-    private static native ByteBuffer takeDirectOverflowNative();
 
     private static native byte[][][] multiGet(
             long nativeHandle, int[] buckets, byte[][] keys, long readOptionsHandle);

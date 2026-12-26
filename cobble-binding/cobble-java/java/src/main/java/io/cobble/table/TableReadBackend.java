@@ -52,13 +52,6 @@ final class TableReadBackend {
                 if (tableView != null) return tableView.getEncodedDirect(bucket, io, keyLength);
                 return readerView.getEncodedDirect(bucket, io, keyLength, options);
             }
-
-            @Override
-            public ByteBuffer takeOverflowBuffer() {
-                if (readOnly != null) return ReadOnlyTable.takeDirectOverflowNative();
-                if (tableView != null) return tableView.takeDirectOverflowBuffer();
-                return readerView.takeDirectOverflowBuffer();
-            }
         };
     }
 
@@ -71,13 +64,6 @@ final class TableReadBackend {
                             readOnly.getNativeHandle(), io, options.getNativeHandle());
                 if (tableView != null) return tableView.multiGetEncodedDirect(io);
                 return readerView.multiGetEncodedDirect(io, options);
-            }
-
-            @Override
-            public ByteBuffer takeOverflowBuffer() {
-                if (readOnly != null) return ReadOnlyTable.takeDirectOverflowNative();
-                if (tableView != null) return tableView.takeDirectOverflowBuffer();
-                return readerView.takeDirectOverflowBuffer();
             }
         };
     }

@@ -10,6 +10,11 @@ import java.util.function.Supplier;
 
 /** Shared helpers for direct-memory Cobble Java APIs. */
 public final class DirectIoUtils {
+    private static final int MAX_CACHED_OVERFLOW_BYTES = 1024 * 1024;
+    // Values are JDK objects so a long-lived thread cannot pin a Cobble classloader.
+    private static final ThreadLocal<ByteBuffer> PENDING_OVERFLOW = new ThreadLocal<>();
+    private static final ThreadLocal<ByteBuffer> IDLE_OVERFLOW = new ThreadLocal<>();
+
     private DirectIoUtils() {}
 
     public static long directAddress(ByteBuffer buffer) {
@@ -21,7 +26,7 @@ public final class DirectIoUtils {
 
     public static ByteBuffer resolveEncodedBuffer(
             ByteBuffer ioBuffer, int encodedLength, Supplier<ByteBuffer> overflowBufferSupplier) {
-        if (encodedLength > 0) {
+        if (encodedLength >= 0) {
             return ioBuffer;
         }
         ByteBuffer overflowBuffer = overflowBufferSupplier.get();
@@ -31,9 +36,36 @@ public final class DirectIoUtils {
         return overflowBuffer;
     }
 
-    /** Resolves an encoded result whose overflow buffer is transferred to the caller. */
+    /**
+     * Resolves the result of a direct read. For negative lengths, takes the overflow result on the
+     * calling thread before the next overflow read. Nonnegative lengths return the input buffer
+     * unchanged.
+     */
     public static ByteBuffer resolveOwnedOverflowBuffer(ByteBuffer ioBuffer, int encodedLength) {
-        return resolveEncodedBuffer(ioBuffer, encodedLength, Db::takeOwnedOverflowNative);
+        return resolveEncodedBuffer(ioBuffer, encodedLength, DirectIoUtils::takeOverflowBuffer);
+    }
+
+    static ByteBuffer takeOverflowBuffer() {
+        ByteBuffer buffer = PENDING_OVERFLOW.get();
+        PENDING_OVERFLOW.set(null);
+        return buffer;
+    }
+
+    // Called from JNI only on overflow. An unclaimed result may be superseded, but its buffer
+    // is never reused for the new result.
+    private static ByteBuffer acquireOverflowBuffer(int minimumCapacity) {
+        ByteBuffer buffer = IDLE_OVERFLOW.get();
+        if (buffer == null || buffer.capacity() < minimumCapacity) {
+            buffer = ByteBuffer.allocateDirect(minimumCapacity);
+        }
+        IDLE_OVERFLOW.set(null);
+        PENDING_OVERFLOW.set(buffer);
+        return buffer;
+    }
+
+    // Called from JNI if writing an acquired buffer failed.
+    private static void discardOverflowBuffer() {
+        PENDING_OVERFLOW.set(null);
     }
 
     public static void copyKey(ByteBuffer target, byte[] key) {
@@ -67,13 +99,18 @@ public final class DirectIoUtils {
      * Internal use only: caller-owned buffers and live views must never be returned.
      */
     public static void returnOverflowBuffer(ByteBuffer buffer) {
-        if (buffer == null) return;
+        if (buffer == null
+                || !buffer.isDirect()
+                || buffer.isReadOnly()
+                || buffer.capacity() > MAX_CACHED_OVERFLOW_BYTES
+                || PENDING_OVERFLOW.get() == buffer
+                || IDLE_OVERFLOW.get() != null) {
+            return;
+        }
         ((Buffer) buffer).clear();
         buffer.order(ByteOrder.BIG_ENDIAN);
-        returnOverflowBufferNative(buffer);
+        IDLE_OVERFLOW.set(buffer);
     }
-
-    private static native void returnOverflowBufferNative(ByteBuffer buffer);
 
     // Bulk ByteBuffer copies retain both owners without locking two caller-provided buffers.
     // A prefix needs only a duplicate, not the extra slice required for an arbitrary offset.

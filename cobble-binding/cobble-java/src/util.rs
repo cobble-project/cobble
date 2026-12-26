@@ -8,7 +8,6 @@ use jni::objects::{
 };
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jint, jlong, jobject, jstring};
-use std::cell::RefCell;
 use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
@@ -497,112 +496,33 @@ pub(crate) fn encode_to_io_or_cached_overflow(
         encode(out)?;
         return Ok(encoded_len);
     }
-    let overflow = get_or_grow_overflow_direct_buffer(env, encoded_len)?;
-    let overflow_addr = env
-        .get_direct_buffer_address(&overflow)
-        .map_err(|err| format!("failed to access overflow direct buffer: {err}"))?;
-    let out = unsafe { std::slice::from_raw_parts_mut(overflow_addr, length) };
-    encode(out)?;
-    Ok(-encoded_len)
-}
-
-pub(crate) fn take_last_overflow_direct_buffer<'local>(
-    env: &mut JNIEnv<'local>,
-) -> Result<jobject, String> {
-    LAST_OVERFLOW_DIRECT_BUFFER.with(|slot| {
-        let guard = slot.borrow();
-        let Some(global) = guard.as_ref() else {
-            return Ok(std::ptr::null_mut());
-        };
-        let local = env
-            .new_local_ref(global.as_obj())
-            .map_err(|err| err.to_string())?;
-        Ok(local.into_raw())
-    })
-}
-
-/// Transfers the cached overflow buffer to a Java-owned read lease, leaving the single slot
-/// empty so reentrant reads cannot overwrite a still-live row.
-pub(crate) fn take_owned_overflow_direct_buffer<'local>(
-    env: &mut JNIEnv<'local>,
-) -> Result<jobject, String> {
-    LAST_OVERFLOW_DIRECT_BUFFER.with(|slot| {
-        let Some(global) = slot.borrow_mut().take() else {
-            return Ok(std::ptr::null_mut());
-        };
-        let local = env
-            .new_local_ref(global.as_obj())
-            .map_err(|err| err.to_string())?;
-        Ok(local.into_raw())
-    })
-}
-
-thread_local! {
-    static LAST_OVERFLOW_DIRECT_BUFFER: RefCell<Option<GlobalRef>> = const { RefCell::new(None) };
-}
-
-/// Returns a completed Java lease to the closing thread's single overflow slot. A full slot
-/// keeps its existing scratch buffer; the returned buffer is then left to Java's Cleaner.
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_io_cobble_DirectIoUtils_returnOverflowBufferNative(
-    mut env: JNIEnv,
-    _class: JClass,
-    buffer: JByteBuffer,
-) {
-    let result = LAST_OVERFLOW_DIRECT_BUFFER.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if guard.is_none() {
-            *guard = Some(env.new_global_ref(&buffer)?);
-        }
-        Ok::<_, jni::errors::Error>(())
-    });
-    if let Err(err) = result {
-        throw_illegal_state(
-            &mut env,
-            format!("failed to retain overflow direct buffer: {err}"),
+    // FindClass uses the classloader of the Java native entry point. Keep the class and
+    // buffer references in this frame rather than retaining either across JNI calls.
+    env.with_local_frame(4, |env| {
+        let class = env.find_class("io/cobble/DirectIoUtils")?;
+        let overflow = JByteBuffer::from(
+            env.call_static_method(
+                &class,
+                "acquireOverflowBuffer",
+                "(I)Ljava/nio/ByteBuffer;",
+                &[JValue::Int(encoded_len)],
+            )?
+            .l()?,
         );
-    }
-}
-
-fn get_or_grow_overflow_direct_buffer<'local>(
-    env: &mut JNIEnv<'local>,
-    required: jint,
-) -> Result<JByteBuffer<'local>, String> {
-    LAST_OVERFLOW_DIRECT_BUFFER.with(|slot| {
-        if let Some(existing) = slot.borrow().as_ref() {
-            let local = env
-                .new_local_ref(existing.as_obj())
-                .map_err(|err| err.to_string())?;
-            let buffer = JByteBuffer::from(local);
-            let capacity = env
-                .get_direct_buffer_capacity(&buffer)
-                .map_err(|err| format!("failed to get overflow direct buffer capacity: {err}"))?;
-            if capacity >= required as usize {
-                return Ok(buffer);
-            }
+        let result = env
+            .get_direct_buffer_address(&overflow)
+            .map_err(|err| format!("failed to access overflow direct buffer: {err}"))
+            .and_then(|address| {
+                let out = unsafe { std::slice::from_raw_parts_mut(address, length) };
+                encode(out)
+            });
+        if let Err(error) = result {
+            env.call_static_method(&class, "discardOverflowBuffer", "()V", &[])?;
+            return Err(FrameError(error));
         }
-
-        let fresh = allocate_direct_byte_buffer(env, required)?;
-        let global = env.new_global_ref(&fresh).map_err(|err| err.to_string())?;
-        *slot.borrow_mut() = Some(global);
-        Ok(fresh)
+        Ok(-encoded_len)
     })
-}
-
-fn allocate_direct_byte_buffer<'local>(
-    env: &mut JNIEnv<'local>,
-    size: jint,
-) -> Result<JByteBuffer<'local>, String> {
-    let value = env
-        .call_static_method(
-            "java/nio/ByteBuffer",
-            "allocateDirect",
-            "(I)Ljava/nio/ByteBuffer;",
-            &[JValue::Int(size)],
-        )
-        .map_err(|err| err.to_string())?;
-    let obj = value.l().map_err(|err| err.to_string())?;
-    Ok(JByteBuffer::from(obj))
+    .map_err(|error: FrameError| error.0)
 }
 
 pub(crate) fn object_class(env: &mut JNIEnv) -> Result<&'static GlobalRef, String> {
