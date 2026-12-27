@@ -1,5 +1,8 @@
+mod memtable;
+
+use self::memtable::SnapshotMemtable;
 use crate::cache::{BlockCache, new_block_cache_with_config};
-use crate::db::select_projected_columns;
+use crate::db::{finish_point_read, restore_read_order, unique_read_keys};
 use crate::db_iter::{DbIterator, DbIteratorOptions};
 use crate::db_state::{DbStateHandle, MultiLSMTreeVersion, new_truncation_cursors_with};
 use crate::db_status::DbLifecycle;
@@ -11,7 +14,7 @@ use crate::key_codec::{
 use crate::lsm::{BatchGetRequest, LSMTree};
 use crate::metrics_manager::MetricsManager;
 use crate::metrics_registry;
-use crate::row_merge::{SchemaMergePlan, merge_schema_values_to_columns};
+use crate::row_merge::SchemaMergePlan;
 use crate::schema::{Schema, SchemaManager, SchemaTransformRegistry};
 use crate::snapshot::{
     build_tree_scopes_from_manifest, build_tree_versions_from_manifest,
@@ -24,13 +27,14 @@ use crate::vlog::VlogStore;
 use crate::{Config, MergeOperatorResolver, ReadOptions, ScanOptions};
 use bytes::Bytes;
 use log::info;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
 /// Read-only database that serves data from a snapshot manifest.
 pub struct ReadOnlyDb {
     file_manager: Arc<FileManager>,
+    memtable: Option<Arc<SnapshotMemtable>>,
     lsm_tree: Arc<LSMTree>,
     vlog_store: Arc<VlogStore>,
     schema_manager: Arc<SchemaManager>,
@@ -175,7 +179,8 @@ impl ReadOnlyDb {
             snapshot_db_id,
             block_cache,
             metrics_manager,
-            manifest,
+            None,
+            &manifest,
             schema_manager,
         )
     }
@@ -209,7 +214,7 @@ impl ReadOnlyDb {
         let manifest_chain = load_manifest_chain_from_path(&file_manager, manifest_path)?;
         let manifest = manifest_chain
             .last()
-            .map(|entry| entry.manifest.clone())
+            .map(|entry| &entry.manifest)
             .ok_or_else(|| {
                 Error::IoError(format!("Snapshot manifest not found: {}", manifest_path))
             })?;
@@ -236,18 +241,21 @@ impl ReadOnlyDb {
             snapshot_db_id,
             block_cache,
             metrics_manager,
+            Some(manifest_path),
             manifest,
             schema_manager,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_from_loaded_manifest(
         config: Config,
         file_manager: Arc<FileManager>,
         snapshot_db_id: String,
         block_cache: Option<BlockCache>,
         metrics_manager: Arc<MetricsManager>,
-        manifest: crate::snapshot::ManifestSnapshot,
+        manifest_path: Option<&str>,
+        manifest: &crate::snapshot::ManifestSnapshot,
         schema_manager: Arc<SchemaManager>,
     ) -> Result<Self> {
         let snapshot_id = manifest.id;
@@ -259,19 +267,18 @@ impl ReadOnlyDb {
         }
         let block_cache_size = config.block_cache_size_bytes()?;
         let value_separation_threshold = config.value_separation_threshold_bytes()?;
-        let time_provider = config.time_provider.create();
         let ttl_provider = Arc::new(TTLProvider::new(
             &TtlConfig {
                 enabled: config.ttl_enabled,
                 default_ttl_seconds: config.default_ttl_seconds,
             },
-            Arc::clone(&time_provider),
+            config.time_provider.create(),
         ));
-        let bucket_ranges = manifest.bucket_ranges.clone();
-        let vlog_version = build_vlog_version_from_manifest(&file_manager, &manifest, true)?;
-        let tree_versions = build_tree_versions_from_manifest(&file_manager, &manifest, true)?;
-        let tree_scopes = build_tree_scopes_from_manifest(&manifest);
-        let truncation_cursors = build_truncation_cursors_from_manifest(&manifest)?;
+        let memtable = SnapshotMemtable::load(&file_manager, manifest_path, manifest)?;
+        let vlog_version = build_vlog_version_from_manifest(&file_manager, manifest, true)?;
+        let tree_versions = build_tree_versions_from_manifest(&file_manager, manifest, true)?;
+        let tree_scopes = build_tree_scopes_from_manifest(manifest);
+        let truncation_cursors = build_truncation_cursors_from_manifest(manifest)?;
         let multi_lsm_version = MultiLSMTreeVersion::from_scopes_with_tree_versions(
             config.total_buckets,
             &tree_scopes,
@@ -293,7 +300,7 @@ impl ReadOnlyDb {
         db_state.store(crate::db_state::DbState {
             seq_id: 0,
             topology_epoch: manifest.topology_epoch,
-            bucket_ranges: bucket_ranges.clone(),
+            bucket_ranges: manifest.bucket_ranges.clone(),
             multi_lsm_version,
             vlog_version,
             active: None,
@@ -327,6 +334,7 @@ impl ReadOnlyDb {
         let lsm_tree = Arc::new(lsm_tree);
         Ok(Self {
             file_manager,
+            memtable,
             lsm_tree,
             vlog_store,
             schema_manager,
@@ -360,7 +368,7 @@ impl ReadOnlyDb {
         metrics_registry::snapshot_metrics(Some(self.metrics_manager.db_id()))
     }
 
-    /// Lookup a key in a bucket across the snapshot LSM levels.
+    /// Look up a key in the snapshot's active MemTable and LSM levels.
     pub fn get(&self, bucket: u16, key: &[u8]) -> Result<Option<Vec<Option<Bytes>>>> {
         self.get_with_options(bucket, key, &self.default_read_options)
     }
@@ -378,44 +386,45 @@ impl ReadOnlyDb {
         options: &ReadOptions,
     ) -> Result<Vec<Option<Vec<Option<Bytes>>>>> {
         let schema = self.schema_manager.latest_schema();
-        let column_family_id = options.resolve_column_family_id_cached(schema.as_ref())?;
-        let num_columns = schema.num_columns_in_family(column_family_id).unwrap_or(0);
-        if let Some(max_index) = options.max_index()
-            && max_index >= num_columns
-        {
-            return Err(Error::IoError(format!(
-                "max_index {} in ReadOptions exceeds num_columns {}",
-                max_index, num_columns
-            )));
-        }
+        let (column_family_id, num_columns) = options.resolve_columns(&schema)?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let mut unique = Vec::<(u16, Vec<u8>)>::new();
-        let mut positions = Vec::with_capacity(keys.len());
-        let mut seen = HashMap::<(u16, Vec<u8>), usize>::new();
-        for (bucket, key) in keys {
-            let entry = (*bucket, key.as_ref().to_vec());
-            let next = unique.len();
-            let index = *seen.entry(entry.clone()).or_insert_with(|| {
-                unique.push(entry);
-                next
-            });
-            positions.push(index);
-        }
+        let (unique, positions) = unique_read_keys(keys);
+
         let snapshot = self.lsm_tree.db_state().load();
         let masks = options.masks(num_columns);
-        let mut requests = unique
-            .into_iter()
-            .map(|(bucket, key)| BatchGetRequest {
+        let mut requests = Vec::with_capacity(unique.len());
+        for (bucket, key) in unique {
+            let encoded_key = encode_key(bucket, column_family_id, key);
+            let mut stopped = snapshot.key_is_truncated(bucket, column_family_id, key);
+            let mut terminal_mask = (num_columns > 1).then(|| vec![0; masks.base_mask.len()]);
+            let mut values = Vec::new();
+            if !stopped && let Some(memtable) = &self.memtable {
+                stopped = memtable.collect_values(
+                    &encoded_key,
+                    num_columns,
+                    &masks.base_mask,
+                    terminal_mask.as_deref_mut(),
+                    &mut values,
+                )?;
+            }
+            let mut decode_mask = masks.base_mask.to_vec();
+            if let Some(terminal) = &terminal_mask {
+                for (decode, done) in decode_mask.iter_mut().zip(terminal) {
+                    *decode &= !done;
+                }
+            }
+            requests.push(BatchGetRequest {
                 bucket,
-                stopped: snapshot.key_is_truncated(bucket, column_family_id, key.as_slice()),
-                encoded_key: encode_key(bucket, column_family_id, key.as_slice()),
-                values: Vec::new(),
-                terminal_mask: (num_columns > 1).then(|| vec![0u8; masks.base_mask.len()]),
-                decode_mask: masks.base_mask.to_vec(),
-            })
-            .collect::<Vec<_>>();
+                encoded_key,
+                values,
+                terminal_mask,
+                decode_mask,
+                stopped,
+            });
+        }
+
         self.lsm_tree.get_many_with_snapshot(
             &self.file_manager,
             Arc::clone(&snapshot),
@@ -426,41 +435,19 @@ impl ReadOnlyDb {
             masks.selected_mask.as_deref(),
             column_family_id,
         )?;
-        let mut unique_results = Vec::with_capacity(requests.len());
-        let mut merge_plan = SchemaMergePlan::new(
-            schema.as_ref(),
-            self.schema_manager.as_ref(),
-            column_family_id,
-        );
+        let mut merge_plan = SchemaMergePlan::new(&schema, &self.schema_manager, column_family_id);
+        let mut results = Vec::with_capacity(requests.len());
         for request in requests {
-            let values = request
-                .values
-                .into_iter()
-                .filter(|value| !self.ttl_provider.expired(&value.value.expired_at))
-                .rev()
-                .collect::<Vec<_>>();
-            if values.is_empty() {
-                unique_results.push(None);
-                continue;
-            }
-            let value = merge_schema_values_to_columns(
-                values,
+            results.push(finish_point_read(
+                request.values,
                 &mut merge_plan,
-                Some(self.ttl_provider.time_provider()),
-                |pointer| {
-                    self.vlog_store
-                        .read_pointer(&snapshot.vlog_version, pointer)
-                },
-            )?;
-            unique_results.push(value.map(|columns| match options.columns() {
-                Some(selected_columns) => select_projected_columns(columns, selected_columns),
-                None => columns,
-            }));
+                &self.ttl_provider,
+                &self.vlog_store,
+                &snapshot.vlog_version,
+                options.columns(),
+            )?);
         }
-        Ok(positions
-            .into_iter()
-            .map(|index| unique_results[index].clone())
-            .collect())
+        Ok(restore_read_order(results, positions))
     }
 
     pub fn get_with_options(
@@ -470,16 +457,8 @@ impl ReadOnlyDb {
         options: &ReadOptions,
     ) -> Result<Option<Vec<Option<Bytes>>>> {
         let schema = self.schema_manager.latest_schema();
-        let column_family_id = options.resolve_column_family_id_cached(schema.as_ref())?;
-        let num_columns = schema.num_columns_in_family(column_family_id).unwrap_or(0);
-        if let Some(max_index) = options.max_index()
-            && max_index >= num_columns
-        {
-            return Err(Error::IoError(format!(
-                "max_index {} in ReadOptions exceeds num_columns {}",
-                max_index, num_columns
-            )));
-        }
+        let (column_family_id, num_columns) = options.resolve_columns(&schema)?;
+
         let snapshot = self.lsm_tree.db_state().load();
         if snapshot.key_is_truncated(bucket, column_family_id, key) {
             return Ok(None);
@@ -487,48 +466,46 @@ impl ReadOnlyDb {
         let encoded_key = encode_key(bucket, column_family_id, key);
         let masks = options.masks(num_columns);
         let selected_mask = masks.selected_mask.as_deref();
-        let lsm_values = self.lsm_tree.get(
-            &self.file_manager,
-            bucket,
-            encoded_key.as_ref(),
-            schema.as_ref(),
-            self.schema_manager.as_ref(),
-            options.columns(),
-            selected_mask,
-            None,
-        )?;
-
-        let values: Vec<_> = lsm_values
-            .into_iter()
-            .filter(|v| !self.ttl_provider.expired(&v.value.expired_at))
-            .rev()
-            .collect();
-        if values.is_empty() {
-            return Ok(None);
+        let mut values = Vec::new();
+        let mut terminal_mask = None;
+        let stopped = if let Some(memtable) = &self.memtable {
+            terminal_mask = (num_columns > 1).then(|| vec![0; masks.base_mask.len()]);
+            memtable.collect_values(
+                &encoded_key,
+                num_columns,
+                &masks.base_mask,
+                terminal_mask.as_deref_mut(),
+                &mut values,
+            )?
+        } else {
+            false
+        };
+        if !stopped {
+            let older = self.lsm_tree.get(
+                &self.file_manager,
+                bucket,
+                encoded_key.as_ref(),
+                schema.as_ref(),
+                self.schema_manager.as_ref(),
+                options.columns(),
+                selected_mask,
+                terminal_mask.as_deref_mut(),
+            )?;
+            if values.is_empty() {
+                values = older;
+            } else {
+                values.extend(older);
+            }
         }
-        let mut merge_plan = SchemaMergePlan::new(
-            schema.as_ref(),
-            self.schema_manager.as_ref(),
-            column_family_id,
-        );
-        merge_schema_values_to_columns(
+        let mut merge_plan = SchemaMergePlan::new(&schema, &self.schema_manager, column_family_id);
+        finish_point_read(
             values,
             &mut merge_plan,
-            Some(self.ttl_provider.time_provider()),
-            |pointer| {
-                self.vlog_store
-                    .read_pointer(&snapshot.vlog_version, pointer)
-            },
+            &self.ttl_provider,
+            &self.vlog_store,
+            &snapshot.vlog_version,
+            options.columns(),
         )
-        .map(|value| {
-            value.map(|columns| {
-                if let Some(selected_columns) = options.columns() {
-                    select_projected_columns(columns, selected_columns)
-                } else {
-                    columns
-                }
-            })
-        })
     }
 
     pub fn scan(&self, bucket: u16, range: Range<&[u8]>) -> Result<DbIterator> {
@@ -608,8 +585,13 @@ impl ReadOnlyDb {
             options.preload_scan_cursor_block(),
             schema_aware,
         )?;
+        let memtable_iters = self
+            .memtable
+            .iter()
+            .map(|memtable| memtable.scan(num_columns, options.columns(), schema_aware))
+            .collect();
         let mut iter = DbIterator::new(
-            Vec::new(),
+            memtable_iters,
             lsm_iters,
             DbIteratorOptions {
                 end_bound,

@@ -1,14 +1,15 @@
 use std::collections::{BTreeSet, HashMap};
 
+use bytes::Bytes;
 use cobble::paths::bucket_snapshot_manifest_path;
 use cobble::test_utils::{
     encode_metadata_payload_for_test, read_metadata_payload_from_path_for_test,
 };
 use cobble::{
     ColumnFamilyOptions, CompactionPolicyKind, Config, Db, MemtableType, MergeOperator,
-    MetricValue, ReadOptions, Reader, ReaderConfig, ScanOptions, SingleDb, TimeProvider,
-    TimeProviderKind, U64CounterMergeOperator, ValueType, VolumeDescriptor, VolumeUsageKind,
-    WriteBatch, load_shard_snapshot_metadata,
+    MetricValue, ReadOnlyDbBuilder, ReadOptions, Reader, ReaderConfig, ScanOptions, SingleDb,
+    TimeProvider, TimeProviderKind, U64CounterMergeOperator, ValueType, VolumeDescriptor,
+    VolumeUsageKind, WriteBatch, load_shard_snapshot_metadata,
 };
 use serde_json::Value as JsonValue;
 use size::Size;
@@ -3377,6 +3378,217 @@ fn test_db_snapshot_uses_active_memtable_incremental_data_when_under_threshold()
     assert_eq!(second_data.len() as u64, *second_end - *second_start);
 
     cleanup_test_root(root);
+}
+
+#[test]
+#[serial_test::serial(file)]
+fn test_db_read_only_reads_active_memtable_snapshot_segments() {
+    for memtable_type in [
+        MemtableType::Skiplist,
+        MemtableType::Hash,
+        MemtableType::Vec,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().to_str().unwrap();
+        let config = Config {
+            volumes: VolumeDescriptor::single_volume(format!("file://{root_path}")),
+            memtable_type,
+            memtable_capacity: Size::from_kib(16),
+            active_memtable_incremental_snapshot_ratio: 1.0,
+            num_columns: 1,
+            ..Config::default()
+        };
+        let db = open_db(config.clone());
+        let snapshot = || {
+            let id = db.snapshot().unwrap();
+            let manifest = wait_for_manifest_in_db(root_path, db.id(), id);
+            (id, serde_json::from_str::<JsonValue>(&manifest).unwrap())
+        };
+
+        db.put(0, b"merge", 0, b"base").unwrap();
+        db.put(0, b"overwritten", 0, b"base").unwrap();
+        db.put(0, b"deleted", 0, b"base").unwrap();
+        db.put(0, b"sst", 0, b"flushed").unwrap();
+        db.put(0, b"a", 0, b"outside").unwrap();
+        db.put(0, b"z", 0, b"outside").unwrap();
+        db.switch_memtable_type(memtable_type, true).unwrap();
+        let (_, base) = snapshot();
+        assert!(!snapshot_tree_file_paths(&base).is_empty());
+        assert!(base["active_memtable_data"].as_array().unwrap().is_empty());
+
+        db.merge(0, b"merge", 0, b"+one").unwrap();
+        db.put(0, b"overwritten", 0, b"first").unwrap();
+        db.put(0, b"first", 0, b"one").unwrap();
+        let (first_id, first) = snapshot();
+        assert_eq!(first["active_memtable_data"].as_array().unwrap().len(), 1);
+
+        db.merge(0, b"merge", 0, b"+two").unwrap();
+        db.put(0, b"overwritten", 0, b"second").unwrap();
+        db.put(0, b"second", 0, b"two").unwrap();
+        db.delete(0, b"deleted", 0).unwrap();
+        let (second_id, second) = snapshot();
+        assert_eq!(second["active_memtable_data"].as_array().unwrap().len(), 2);
+        let manifest_path = db.shard_snapshot_metadata(second_id).unwrap().manifest_path;
+
+        db.put(0, b"overwritten", 0, b"not snapshotted").unwrap();
+        let storage_files = || {
+            let data_files = std::fs::read_dir(root.path().join(db.id()).join("data"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<BTreeSet<_>>();
+            (local_snapshot_manifest_ids(root_path, db.id()), data_files)
+        };
+        let before = storage_files();
+
+        let reader_config = Config {
+            active_memtable_incremental_snapshot_ratio: 0.0,
+            ..config
+        };
+        let older = Db::open_read_only(reader_config.clone(), first_id, db.id()).unwrap();
+        let newest = ReadOnlyDbBuilder::new(reader_config.clone())
+            .open_with_manifest_path(manifest_path)
+            .unwrap();
+        let row = |value| vec![Some(Bytes::from_static(value))];
+        assert_eq!(older.get(0, b"merge").unwrap(), Some(row(b"base+one")));
+        assert_eq!(older.get(0, b"overwritten").unwrap(), Some(row(b"first")));
+        assert_eq!(older.get(0, b"deleted").unwrap(), Some(row(b"base")));
+        assert_eq!(older.get(0, b"second").unwrap(), None);
+        assert_eq!(newest.get(0, b"merge").unwrap(), Some(row(b"base+one+two")));
+        assert_eq!(newest.get(0, b"overwritten").unwrap(), Some(row(b"second")));
+        assert_eq!(newest.get(0, b"deleted").unwrap(), None);
+
+        let keys: [&[u8]; 6] = [b"second", b"deleted", b"sst", b"merge", b"first", b"second"];
+        let keys = keys.map(|key| (0, key));
+        assert_eq!(
+            newest.multi_get(&keys).unwrap(),
+            vec![
+                Some(row(b"two")),
+                None,
+                Some(row(b"flushed")),
+                Some(row(b"base+one+two")),
+                Some(row(b"one")),
+                Some(row(b"two")),
+            ]
+        );
+        let scanned = newest
+            .scan(0, b"deleted".as_slice()..b"z".as_slice())
+            .unwrap()
+            .collect::<cobble::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            scanned,
+            vec![
+                (Bytes::from_static(b"first"), row(b"one")),
+                (Bytes::from_static(b"merge"), row(b"base+one+two")),
+                (Bytes::from_static(b"overwritten"), row(b"second")),
+                (Bytes::from_static(b"second"), row(b"two")),
+                (Bytes::from_static(b"sst"), row(b"flushed")),
+            ]
+        );
+        assert_eq!(storage_files(), before);
+        drop((older, newest));
+
+        let mut schema = db.update_schema();
+        schema.add_column(1, None, None, None).unwrap();
+        schema.commit();
+        let (next_id, next) = snapshot();
+        assert!(next["active_memtable_data"].as_array().unwrap().is_empty());
+        assert!(!snapshot_tree_file_paths(&next).is_empty());
+        let evolved = Db::open_read_only(reader_config, next_id, db.id()).unwrap();
+        assert_eq!(
+            evolved.get(0, b"overwritten").unwrap(),
+            Some(vec![Some(Bytes::from_static(b"not snapshotted")), None])
+        );
+        db.close().unwrap();
+    }
+}
+
+#[test]
+#[serial_test::serial(file)]
+fn test_db_read_only_projects_exported_memtable_snapshot_and_rejects_bad_segments() {
+    let source = tempfile::tempdir().unwrap();
+    let exports = tempfile::tempdir().unwrap();
+    let destination = exports.path().join("archives");
+    let source_path = source.path().to_str().unwrap();
+    let config = Config {
+        volumes: VolumeDescriptor::single_volume(source_path),
+        memtable_capacity: Size::from_kib(16),
+        active_memtable_incremental_snapshot_ratio: 1.0,
+        num_columns: 3,
+        ..Config::default()
+    };
+    let db = open_db(config.clone());
+    db.put(0, b"row", 0, b"zero").unwrap();
+    db.put(0, b"row", 1, b"one").unwrap();
+    let first = db.snapshot().unwrap();
+    wait_for_manifest_in_db(source_path, db.id(), first);
+    db.put(0, b"row", 2, b"two").unwrap();
+    let second = db.snapshot().unwrap();
+    wait_for_manifest_in_db(source_path, db.id(), second);
+
+    let destination_volume = VolumeDescriptor::single_volume(destination.to_str().unwrap())
+        .pop()
+        .unwrap();
+    let exported = db
+        .export_snapshot(second, destination_volume)
+        .unwrap()
+        .wait()
+        .unwrap();
+    db.close().unwrap();
+    source.close().unwrap();
+
+    let manifest_path = destination.join(bucket_snapshot_manifest_path(&exported.db_id, second));
+    let payload = read_metadata_payload_from_path_for_test(manifest_path).unwrap();
+    let manifest: JsonValue = serde_json::from_slice(&payload).unwrap();
+    assert!(snapshot_tree_file_paths(&manifest).is_empty());
+    let segments = active_snapshot_segments_from_manifest(&manifest).unwrap();
+    assert_eq!(segments.len(), 2);
+
+    let reader_config = Config {
+        volumes: VolumeDescriptor::single_volume(exports.path().to_str().unwrap()),
+        active_memtable_incremental_snapshot_ratio: 0.0,
+        ..config
+    };
+    // The reader's configured volume is a parent of the export destination, so active
+    // segments must resolve relative to the explicit manifest rather than the volume root.
+    let open = || {
+        ReadOnlyDbBuilder::new(reader_config.clone())
+            .open_with_manifest_path(&exported.manifest_path)
+    };
+    let readonly = open().unwrap();
+    let projected = vec![
+        Some(Bytes::from_static(b"two")),
+        Some(Bytes::from_static(b"zero")),
+    ];
+    let read_options = ReadOptions::for_columns(vec![2, 0]);
+    assert_eq!(
+        readonly.get_with_options(0, b"row", &read_options).unwrap(),
+        Some(projected.clone())
+    );
+    assert_eq!(
+        readonly
+            .multi_get_with_options(
+                &[(0, b"row".as_slice()), (0, b"missing".as_slice())],
+                &read_options
+            )
+            .unwrap(),
+        vec![Some(projected.clone()), None]
+    );
+    let scan_options = ScanOptions::for_columns(vec![2, 0]);
+    let cursor = readonly
+        .scan_with_options(0, b"r".as_slice()..b"s".as_slice(), &scan_options)
+        .unwrap();
+    drop(readonly);
+    assert_eq!(
+        cursor.collect::<cobble::Result<Vec<_>>>().unwrap(),
+        vec![(Bytes::from_static(b"row"), projected)]
+    );
+
+    let last_segment = destination.join(&exported.db_id).join(&segments[1].0);
+    std::fs::write(&last_segment, encode_metadata_payload_for_test(&[])).unwrap();
+    assert!(matches!(open(), Err(cobble::Error::InvalidState(_))));
+    std::fs::remove_file(&last_segment).unwrap();
+    assert!(matches!(open(), Err(cobble::Error::IoError(_))));
 }
 
 #[test]

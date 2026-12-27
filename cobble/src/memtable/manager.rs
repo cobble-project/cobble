@@ -14,7 +14,7 @@ use crate::db_state::{
 use crate::db_status::DbLifecycle;
 use crate::error::Error::InvalidState;
 use crate::error::{Error, Result};
-use crate::file::{File, FileManager, MetadataReader, TrackedFileId};
+use crate::file::{File, FileManager, TrackedFileId};
 use crate::format::{FileBuildResult, FileBuilder, FileBuilderFactory};
 use crate::iterator::{DeduplicatingIterator, KvIterator};
 use crate::lsm::LSMTree;
@@ -27,7 +27,10 @@ use crate::metrics_manager::MetricsManager;
 use crate::parquet::{ParquetWriter, ParquetWriterOptions};
 use crate::paths::snapshot_active_data_relative_path;
 use crate::schema::{Schema, SchemaManager};
-use crate::snapshot::{ActiveMemtableSnapshotData, SnapshotCallback, SnapshotManager};
+use crate::snapshot::{
+    ActiveMemtableSnapshotData, DbSnapshot, SnapshotCallback, SnapshotManager,
+    read_active_memtable_segments,
+};
 use crate::sst::{SSTWriter, SSTWriterOptions};
 use crate::r#type::{
     ENCODED_KEY_PREFIX_BYTES, KvValue, RefKey, RefValue, ValueType, key_bucket, key_column_family,
@@ -310,13 +313,14 @@ struct FlushTreeBuilder {
     max_bucket: u16,
 }
 
-pub(crate) struct SnapshotCompletion {
-    pub(crate) snapshot_id: u64,
-    pub(crate) manager: SnapshotManager,
-    pub(crate) truncation_cursors: Option<TruncationCursorSnapshot>,
-    pub(crate) wal_checkpoint_id: u64,
-    pub(crate) wal_volume: Option<crate::config::VolumeDescriptor>,
-    pub(crate) force_full: bool,
+struct SnapshotCompletion {
+    snapshot_id: u64,
+    manager: SnapshotManager,
+    truncation_cursors: Option<TruncationCursorSnapshot>,
+    wal_checkpoint_id: u64,
+    wal_volume: Option<crate::config::VolumeDescriptor>,
+    // Active segments have no schema tag of their own. None forces an SST flush.
+    incremental_schema_id: Option<u64>,
 }
 
 pub(crate) struct ActiveMemtable {
@@ -1667,28 +1671,11 @@ impl MemtableManager {
     }
 
     fn flush_active_with_auto_snapshot(&self, cause: FlushCause) -> Result<Option<Uuid>> {
-        let auto_snapshot = self
-            .auto_snapshot_manager
-            .as_ref()
-            .map(|manager| SnapshotCompletion {
-                snapshot_id: manager.create_snapshot(None).id,
-                manager: manager.clone(),
-                truncation_cursors: None,
-                wal_checkpoint_id: 0,
-                wal_volume: None,
-                // An incremental active snapshot would keep the buffer we need to release.
-                force_full: cause == FlushCause::MemoryShrink,
-            });
-        let auto_snapshot_id = auto_snapshot
-            .as_ref()
-            .map(|snapshot| (snapshot.snapshot_id, snapshot.manager.clone()));
-        let result = self.flush_active_internal(auto_snapshot, cause);
-        if let Err(err) = &result
-            && let Some((snapshot_id, manager)) = auto_snapshot_id
-        {
-            manager.fail_snapshot(snapshot_id, err.clone());
-        }
-        result
+        let Some(manager) = &self.auto_snapshot_manager else {
+            return self.flush_active_internal(None, cause);
+        };
+        let snapshot = manager.create_snapshot(None);
+        self.flush_snapshot_under_rotation(&snapshot, manager, cause, 0, None)
     }
 
     /// Allocates and captures a snapshot in one rotation critical section so snapshot ids follow
@@ -1698,10 +1685,7 @@ impl MemtableManager {
         manager: SnapshotManager,
         callback: Option<SnapshotCallback>,
     ) -> Result<u64> {
-        let _rotation_guard = self.rotation_lock.lock().unwrap();
-        let snapshot_id = manager.create_snapshot(callback).id;
-        self.flush_snapshot_under_rotation(snapshot_id, manager)?;
-        Ok(snapshot_id)
+        self.create_snapshot_with_wal_checkpoint(manager, callback, 0, None)
     }
 
     pub(crate) fn create_snapshot_with_before_flush<F>(
@@ -1714,13 +1698,13 @@ impl MemtableManager {
         F: FnOnce(u64) -> Result<()>,
     {
         let _rotation_guard = self.rotation_lock.lock().unwrap();
-        let snapshot_id = manager.create_snapshot(callback).id;
-        if let Err(err) = before_flush(snapshot_id) {
-            manager.fail_snapshot(snapshot_id, err.clone());
+        let snapshot = manager.create_snapshot(callback);
+        if let Err(err) = before_flush(snapshot.id) {
+            manager.fail_snapshot(snapshot.id, err.clone());
             return Err(err);
         }
-        self.flush_snapshot_under_rotation(snapshot_id, manager)?;
-        Ok(snapshot_id)
+        self.flush_snapshot_under_rotation(&snapshot, &manager, FlushCause::Snapshot, 0, None)?;
+        Ok(snapshot.id)
     }
 
     pub(crate) fn create_snapshot_with_wal_checkpoint(
@@ -1731,23 +1715,15 @@ impl MemtableManager {
         wal_volume: Option<crate::config::VolumeDescriptor>,
     ) -> Result<u64> {
         let _rotation_guard = self.rotation_lock.lock().unwrap();
-        let snapshot_id = manager.create_snapshot(callback).id;
-        self.flush_snapshot_with_checkpoint_under_rotation(
-            snapshot_id,
-            manager,
+        let snapshot = manager.create_snapshot(callback);
+        self.flush_snapshot_under_rotation(
+            &snapshot,
+            &manager,
+            FlushCause::Snapshot,
             wal_checkpoint_id,
             wal_volume,
-            false,
         )?;
-        Ok(snapshot_id)
-    }
-
-    fn flush_snapshot_under_rotation(
-        &self,
-        snapshot_id: u64,
-        manager: SnapshotManager,
-    ) -> Result<()> {
-        self.flush_snapshot_with_checkpoint_under_rotation(snapshot_id, manager, 0, None, false)
+        Ok(snapshot.id)
     }
 
     pub(crate) fn create_independent_snapshot(
@@ -1756,33 +1732,31 @@ impl MemtableManager {
         callback: crate::snapshot::IndependentSnapshotCallback,
     ) -> Result<()> {
         let _rotation_guard = self.rotation_lock.lock().unwrap();
-        let snapshot_id = manager.create_independent_snapshot(callback).id;
-        self.flush_snapshot_with_checkpoint_under_rotation(snapshot_id, manager, 0, None, true)
+        let snapshot = manager.create_independent_snapshot(callback);
+        self.flush_snapshot_under_rotation(&snapshot, &manager, FlushCause::Snapshot, 0, None)?;
+        Ok(())
     }
 
-    fn flush_snapshot_with_checkpoint_under_rotation(
+    fn flush_snapshot_under_rotation(
         &self,
-        snapshot_id: u64,
-        manager: SnapshotManager,
+        snapshot: &DbSnapshot,
+        manager: &SnapshotManager,
+        cause: FlushCause,
         wal_checkpoint_id: u64,
         wal_volume: Option<crate::config::VolumeDescriptor>,
-        force_full: bool,
-    ) -> Result<()> {
-        let snapshot = SnapshotCompletion {
-            snapshot_id,
+    ) -> Result<Option<Uuid>> {
+        // Independent snapshots must be self-contained; a shrink must release the buffer.
+        let incremental = !snapshot.independent && cause != FlushCause::MemoryShrink;
+        let completion = SnapshotCompletion {
+            snapshot_id: snapshot.id,
             manager: manager.clone(),
             truncation_cursors: None,
             wal_checkpoint_id,
             wal_volume,
-            force_full,
+            incremental_schema_id: incremental.then_some(snapshot.latest_schema_id),
         };
-        match self.flush_active_internal(Some(snapshot), FlushCause::Snapshot) {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                manager.fail_snapshot(snapshot_id, err.clone());
-                Err(err)
-            }
-        }
+        self.flush_active_internal(Some(completion), cause)
+            .inspect_err(|err| manager.fail_snapshot(snapshot.id, err.clone()))
     }
 
     fn flush_active_internal(
@@ -1805,15 +1779,13 @@ impl MemtableManager {
         let mut to_flush = None;
         let mut active_memtable_snapshot = None;
         let mut flushed_id = None;
-        if snapshot.is_some()
+        if let Some(schema_id) = snapshot.as_ref().and_then(|job| job.incremental_schema_id)
             && let Some(active) = snapshot_state.active.as_ref()
         {
             let mut inner_active = active.write().unwrap();
-            if let Some(memtable) = inner_active.readable_memtable()
+            if inner_active.schema.version() == schema_id
+                && let Some(memtable) = inner_active.readable_memtable()
                 && !memtable.is_empty()
-                && !snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.force_full)
                 && self.should_use_active_incremental_snapshot(memtable)
             {
                 let capture_end = memtable.data_offset();
@@ -2269,103 +2241,20 @@ fn decode_active_snapshot_segments_into_memtable(
     segments: &[ActiveMemtableSnapshotData],
     ranges: Option<&[std::ops::RangeInclusive<u16>]>,
 ) -> Result<VecMemtable> {
-    if segments.is_empty() {
-        return Ok(VecMemtable::with_capacity(1));
-    }
-    let first = &segments[0];
-    let mut expected_data_start = 0u64;
-    let mut required_capacity = 0u64;
-    for segment in segments {
-        if segment.memtable_type != first.memtable_type || segment.memtable_id != first.memtable_id
-        {
-            return Err(Error::InvalidState(
-                "active memtable snapshot segment metadata mismatch".to_string(),
-            ));
-        }
-        if segment.end_offset < segment.start_offset || segment.start_offset != expected_data_start
-        {
-            return Err(Error::InvalidState(
-                "active memtable snapshot data offsets are discontinuous".to_string(),
-            ));
-        }
-        expected_data_start = segment.end_offset;
-        required_capacity = required_capacity
-            .checked_add(segment.end_offset - segment.start_offset)
-            .ok_or_else(|| {
-                Error::IoError("active memtable snapshot capacity overflow".to_string())
-            })?;
-    }
-    let capacity = usize::try_from(required_capacity.max(1))
-        .map_err(|_| Error::IoError("active memtable snapshot too large".to_string()))?;
+    // A contiguous stream starts at zero, so its last exclusive offset is its size.
+    let capacity = usize::try_from(segments.last().map_or(0, |s| s.end_offset))
+        .map_err(|_| Error::IoError("active memtable snapshot too large".into()))?;
     let mut memtable = VecMemtable::with_capacity(capacity);
-
-    for segment in segments {
-        let reader = file_manager.open_metadata_file_reader_untracked(&segment.path)?;
-        let segment_payload = MetadataReader::new(reader).read_all()?;
-        let kv_bytes = segment_payload.as_ref();
-        let expected_kv_len = usize::try_from(segment.end_offset - segment.start_offset)
-            .map_err(|_| Error::IoError("active memtable kv length overflow".to_string()))?;
-        if kv_bytes.len() != expected_kv_len {
-            return Err(Error::InvalidState(format!(
-                "active memtable kv bytes mismatch: {} != {}",
-                kv_bytes.len(),
-                expected_kv_len
-            )));
+    read_active_memtable_segments(file_manager, None, segments, |key, value| {
+        if let Some(ranges) = ranges {
+            let bucket = key_bucket(&key)
+                .ok_or_else(|| InvalidState("encoded key missing bucket prefix".into()))?;
+            if !ranges.iter().any(|range| range.contains(&bucket)) {
+                return Ok(());
+            }
         }
-        let mut kv_pos = 0usize;
-        while kv_pos < kv_bytes.len() {
-            if kv_pos + 8 > kv_bytes.len() {
-                return Err(Error::InvalidState(
-                    "truncated active memtable kv entry header".to_string(),
-                ));
-            }
-            let key_len = match segment.memtable_type {
-                MemtableType::Hash => {
-                    u32::from_be_bytes(kv_bytes[kv_pos..kv_pos + 4].try_into().unwrap()) as usize
-                }
-                MemtableType::Skiplist | MemtableType::Vec | MemtableType::Adaptive => {
-                    u32::from_le_bytes(kv_bytes[kv_pos..kv_pos + 4].try_into().unwrap()) as usize
-                }
-            };
-            let value_len = match segment.memtable_type {
-                MemtableType::Hash => {
-                    u32::from_be_bytes(kv_bytes[kv_pos + 4..kv_pos + 8].try_into().unwrap())
-                        as usize
-                }
-                MemtableType::Skiplist | MemtableType::Vec | MemtableType::Adaptive => {
-                    u32::from_le_bytes(kv_bytes[kv_pos + 4..kv_pos + 8].try_into().unwrap())
-                        as usize
-                }
-            };
-            let entry_end = kv_pos
-                .checked_add(8)
-                .and_then(|v| v.checked_add(key_len))
-                .and_then(|v| v.checked_add(value_len))
-                .ok_or_else(|| Error::IoError("active memtable kv entry overflow".to_string()))?;
-            if entry_end > kv_bytes.len() {
-                return Err(Error::InvalidState(
-                    "truncated active memtable kv entry body".to_string(),
-                ));
-            }
-            let key_start = kv_pos + 8;
-            let value_start = key_start + key_len;
-            if let Some(ranges) = ranges {
-                let bucket = key_bucket(&kv_bytes[key_start..value_start]).ok_or_else(|| {
-                    Error::InvalidState("encoded key missing bucket prefix".into())
-                })?;
-                if !ranges.iter().any(|range| range.contains(&bucket)) {
-                    kv_pos = entry_end;
-                    continue;
-                }
-            }
-            memtable.put(
-                &kv_bytes[key_start..value_start],
-                &kv_bytes[value_start..entry_end],
-            )?;
-            kv_pos = entry_end;
-        }
-    }
-
+        memtable.put(&key, &value)
+    })?;
     Ok(memtable)
 }
 

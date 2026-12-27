@@ -72,6 +72,11 @@ pub(crate) fn schema_file_path_from_snapshot_manifest_path(
     manifest_path: &str,
     schema_id: u64,
 ) -> Result<String> {
+    snapshot_db_file_path(manifest_path, &schema_file_relative_path(schema_id))
+}
+
+/// Resolve a DB-relative metadata file against the source of an explicit manifest.
+pub(crate) fn snapshot_db_file_path(manifest_path: &str, relative: &str) -> Result<String> {
     map_url_path(manifest_path, |path| {
         let (snapshot_dir, _) = path.rsplit_once('/').ok_or_else(|| {
             Error::InvalidState(format!(
@@ -91,12 +96,7 @@ pub(crate) fn schema_file_path_from_snapshot_manifest_path(
                 manifest_path, SNAPSHOT_DIR
             )));
         }
-        Ok(format!(
-            "{}/{}/{}",
-            db_root,
-            SCHEMA_DIR,
-            schema_file_name(schema_id)
-        ))
+        Ok(format!("{db_root}/{relative}"))
     })
 }
 

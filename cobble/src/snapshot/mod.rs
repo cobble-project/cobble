@@ -27,7 +27,7 @@ pub(crate) use manifest::{
     build_vlog_version_from_manifest, list_snapshot_manifest_ids, load_manifest_chain_from_path,
     load_manifest_entry, load_manifest_for_snapshot, snapshot_manifest_name,
 };
-pub(crate) use memtable::ActiveMemtableSnapshotData;
+pub(crate) use memtable::{ActiveMemtableSnapshotData, read_active_memtable_segments};
 pub use metadata::{
     ShardSnapshotMetadata, load_global_snapshot_metadata, load_shard_snapshot_metadata,
 };

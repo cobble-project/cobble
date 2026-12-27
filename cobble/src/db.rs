@@ -22,7 +22,7 @@ use crate::sst::row_codec::{
     DecodedValue, decode_key, decode_memtable_value, decode_value, decode_value_masked,
 };
 use crate::r#type::{Column, RefColumn, RefKey, RefValue, Value, ValueType};
-use crate::vlog::VlogStore;
+use crate::vlog::{VlogStore, VlogVersion};
 use crate::wal::{WalCompletion, WalId, WalSegment, WalStore, WalWriter};
 use crate::write_batch::{WriteBatch, WriteOp};
 use crate::writer_options::WriterOptions;
@@ -168,15 +168,66 @@ impl Default for RescaleOptions {
     }
 }
 
-pub(crate) fn select_projected_columns<T>(
-    mut columns: Vec<Option<T>>,
-    selected_columns: &[usize],
-) -> Vec<Option<T>> {
-    let mut projected = Vec::with_capacity(selected_columns.len());
-    for &column_idx in selected_columns {
-        projected.push(columns.get_mut(column_idx).and_then(|column| column.take()));
+type ReadKey<'a> = (u16, &'a [u8]);
+
+/// Keep key bytes borrowed and allocate an order map only when a duplicate appears.
+pub(crate) fn unique_read_keys<K: AsRef<[u8]>>(
+    keys: &[(u16, K)],
+) -> (Vec<ReadKey<'_>>, Option<Vec<usize>>) {
+    let mut unique = Vec::with_capacity(keys.len());
+    let mut positions: Option<Vec<usize>> = None;
+    let mut seen = HashMap::with_capacity(keys.len());
+    for (input_index, (bucket, key)) in keys.iter().enumerate() {
+        let entry = (*bucket, key.as_ref());
+        let next = unique.len();
+        let index = *seen.entry(entry).or_insert_with(|| {
+            unique.push(entry);
+            next
+        });
+        if let Some(positions) = positions.as_mut() {
+            positions.push(index);
+        } else if index != input_index {
+            let mut duplicate_positions = Vec::with_capacity(keys.len());
+            duplicate_positions.extend(0..input_index);
+            duplicate_positions.push(index);
+            positions = Some(duplicate_positions);
+        }
     }
-    projected
+    (unique, positions)
+}
+
+pub(crate) fn restore_read_order<T: Clone>(
+    results: Vec<T>,
+    positions: Option<Vec<usize>>,
+) -> Vec<T> {
+    match positions {
+        None => results,
+        Some(positions) => positions.into_iter().map(|i| results[i].clone()).collect(),
+    }
+}
+
+/// Both point-read paths collect newest first; merge operators consume oldest first.
+pub(crate) fn finish_point_read(
+    mut values: Vec<SchemaValue>,
+    plan: &mut SchemaMergePlan<'_>,
+    ttl: &TTLProvider,
+    vlog: &VlogStore,
+    version: &VlogVersion,
+    selected: Option<&[usize]>,
+) -> Result<Option<Vec<Option<Bytes>>>> {
+    values.retain(|v| !ttl.expired(&v.value.expired_at));
+    values.reverse();
+    let result =
+        merge_schema_values_to_columns(values, plan, Some(ttl.time_provider()), |pointer| {
+            vlog.read_pointer(version, pointer)
+        })?;
+    Ok(result.map(|mut columns| match selected {
+        None => columns,
+        Some(indices) => indices
+            .iter()
+            .map(|&index| columns.get_mut(index).and_then(Option::take))
+            .collect(),
+    }))
 }
 
 impl Db {
@@ -1985,39 +2036,11 @@ impl Db {
     ) -> Result<Vec<Option<Vec<Option<Bytes>>>>> {
         let _access = self.begin_access()?;
         let schema = self.schema_manager.latest_schema();
-        let column_family_id = options.resolve_column_family_id_cached(schema.as_ref())?;
-        let num_columns = schema.num_columns_in_family(column_family_id).unwrap_or(0);
-        if let Some(max_index) = options.max_index()
-            && max_index >= num_columns
-        {
-            return Err(Error::IoError(format!(
-                "max_index {} in ReadOptions exceeds num_columns {}",
-                max_index, num_columns
-            )));
-        }
+        let (column_family_id, num_columns) = options.resolve_columns(&schema)?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let key_count = keys.len() as u64;
-        let mut unique = Vec::<(u16, &[u8])>::with_capacity(keys.len());
-        let mut positions: Option<Vec<usize>> = None;
-        let mut seen = HashMap::<(u16, &[u8]), usize>::with_capacity(keys.len());
-        for (input_index, (bucket, key)) in keys.iter().enumerate() {
-            let entry = (*bucket, key.as_ref());
-            let next = unique.len();
-            let index = *seen.entry(entry).or_insert_with(|| {
-                unique.push(entry);
-                next
-            });
-            if let Some(positions) = positions.as_mut() {
-                positions.push(index);
-            } else if index != input_index {
-                let mut duplicate_positions = Vec::with_capacity(keys.len());
-                duplicate_positions.extend(0..input_index);
-                duplicate_positions.push(index);
-                positions = Some(duplicate_positions);
-            }
-        }
+        let (unique, positions) = unique_read_keys(keys);
 
         let snapshot = self.db_state.load();
         let selected_columns = options.columns();
@@ -2115,57 +2138,26 @@ impl Db {
             self.maybe_mark_error_on_read(&err);
             return Err(err);
         }
-        let unique_results = (|| {
-            let mut unique_results = Vec::with_capacity(requests.len());
-            let mut merge_plan = SchemaMergePlan::new(
-                schema.as_ref(),
-                self.schema_manager.as_ref(),
-                column_family_id,
-            );
-            for request in requests {
-                let values = request
-                    .values
-                    .into_iter()
-                    .filter(|value| !self.ttl_provider.expired(&value.value.expired_at))
-                    .rev()
-                    .collect::<Vec<_>>();
-                if values.is_empty() {
-                    unique_results.push(None);
-                    continue;
-                }
-                let result = merge_schema_values_to_columns(
-                    values,
-                    &mut merge_plan,
-                    Some(self.time_provider.as_ref()),
-                    |pointer| {
-                        self.vlog_store
-                            .read_pointer(&snapshot.vlog_version, pointer)
-                    },
-                )?;
-                unique_results.push(result.map(|columns| match selected_columns {
-                    Some(selected) => select_projected_columns(columns, selected),
-                    None => columns,
-                }));
-            }
-            Ok::<_, Error>(unique_results)
-        })();
-        let unique_results = match unique_results {
-            Ok(results) => results,
-            Err(err) => {
-                self.maybe_mark_error_on_read(&err);
-                return Err(err);
-            }
-        };
-        let result: Result<Vec<_>> = match positions {
-            None => Ok(unique_results),
-            Some(positions) => Ok(positions
-                .into_iter()
-                .map(|index| unique_results[index].clone())
-                .collect()),
-        };
-        let decision = self.memtable_manager.record_adaptive_point_read(key_count);
+        let mut merge_plan = SchemaMergePlan::new(&schema, &self.schema_manager, column_family_id);
+        let mut results = Vec::with_capacity(requests.len());
+        for request in requests {
+            let row = finish_point_read(
+                request.values,
+                &mut merge_plan,
+                &self.ttl_provider,
+                &self.vlog_store,
+                &snapshot.vlog_version,
+                selected_columns,
+            )
+            .inspect_err(|error| self.maybe_mark_error_on_read(error))?;
+            results.push(row);
+        }
+
+        let decision = self
+            .memtable_manager
+            .record_adaptive_point_read(keys.len() as u64);
         self.apply_adaptive_decision(decision);
-        result
+        Ok(restore_read_order(results, positions))
     }
 
     pub fn get_with_options(
@@ -2179,16 +2171,8 @@ impl Db {
         // path (including truncated miss and empty values) before applying any adaptive decision.
         let result = (|| {
             let schema = self.schema_manager.latest_schema();
-            let column_family_id = options.resolve_column_family_id_cached(schema.as_ref())?;
-            let num_columns = schema.num_columns_in_family(column_family_id).unwrap_or(0);
-            if let Some(max_index) = options.max_index()
-                && max_index >= num_columns
-            {
-                return Err(Error::IoError(format!(
-                    "max_index {} in ReadOptions exceeds num_columns {}",
-                    max_index, num_columns
-                )));
-            }
+            let (column_family_id, num_columns) = options.resolve_columns(&schema)?;
+
             let snapshot = self.db_state.load();
             if snapshot.key_is_truncated(bucket, column_family_id, key) {
                 return Ok(None);
@@ -2308,42 +2292,17 @@ impl Db {
                 values.push(value);
             }
 
-            let values: Vec<SchemaValue> = values
-                .into_iter()
-                .filter(|value| !self.ttl_provider.expired(&value.value.expired_at))
-                .rev()
-                .collect();
-
-            if values.is_empty() {
-                return Ok(None);
-            }
-            let mut merge_plan = SchemaMergePlan::new(
-                schema.as_ref(),
-                self.schema_manager.as_ref(),
-                column_family_id,
-            );
-            let result = merge_schema_values_to_columns(
+            let mut merge_plan =
+                SchemaMergePlan::new(&schema, &self.schema_manager, column_family_id);
+            finish_point_read(
                 values,
                 &mut merge_plan,
-                Some(self.time_provider.as_ref()),
-                |pointer| {
-                    self.vlog_store
-                        .read_pointer(&snapshot.vlog_version, pointer)
-                },
-            );
-            match result {
-                Ok(value) => Ok(value.map(|columns| {
-                    if let Some(selected_columns) = selected_columns {
-                        select_projected_columns(columns, selected_columns)
-                    } else {
-                        columns
-                    }
-                })),
-                Err(err) => {
-                    self.maybe_mark_error_on_read(&err);
-                    Err(err)
-                }
-            }
+                &self.ttl_provider,
+                &self.vlog_store,
+                &snapshot.vlog_version,
+                selected_columns,
+            )
+            .inspect_err(|error| self.maybe_mark_error_on_read(error))
         })();
 
         // Record exactly one point read on every return path (truncated miss, empty-values miss,

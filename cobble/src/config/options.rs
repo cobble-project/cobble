@@ -474,8 +474,17 @@ impl ReadOptions {
         self.column_family.as_deref()
     }
 
-    pub(crate) fn max_index(&self) -> Option<usize> {
-        self.max_index
+    pub(crate) fn resolve_columns(&self, schema: &Schema) -> Result<(u8, usize)> {
+        let family = self.resolve_column_family_id_cached(schema)?;
+        let num_columns = schema.num_columns_in_family(family).unwrap_or(0);
+        if let Some(max_index) = self.max_index
+            && max_index >= num_columns
+        {
+            return Err(Error::IoError(format!(
+                "max_index {max_index} in ReadOptions exceeds num_columns {num_columns}"
+            )));
+        }
+        Ok((family, num_columns))
     }
 
     pub(crate) fn masks(&self, num_columns: usize) -> ReadOptionsMasks {
