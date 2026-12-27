@@ -309,7 +309,7 @@ def test_pickle_public_value_inventory_and_errors() -> None:
     assert value_types == {
         "BucketRange", "ColumnFamily", "ColumnFamilyId", "SnapshotColumnFamily",
         "CounterValue", "ImportStorageMode", "GaugeValue", "GlobalSnapshot",
-        "HistogramValue", "MemtableType", "MergeOperatorSpec", "MetricLabel",
+        "HistogramValue", "MemoryUsage", "MemtableType", "MergeOperatorSpec", "MetricLabel",
         "MetricSample", "OwnedBytes", "OwnedBatch", "OwnedRow", "OwnedMultiGetResult",
         "ReadOptions", "ReaderMode", "RecoveryMode", "ScanOptions", "ScanPlan",
         "ScanSplit", "ScanSplitBoundary", "ScanSplitPartition", "ScanRow", "Schema",
@@ -372,6 +372,8 @@ def test_pickle_public_value_inventory_and_errors() -> None:
 
 def test_pickle_detached_values_and_write_batches(tmp_path: Path) -> None:
     raw = pycobble.SingleDb.open(_config(tmp_path / "raw-results"))
+    raw.reconfigure_memory(block_cache_size_bytes=1 << 20, memtable_buffer_count=3)
+    usage = raw.memory_usage()
     raw_batch = pycobble.WriteBatch()
     raw_batch.put(0, b"ordered", 0, b"first")
     raw_batch.delete(0, b"ordered", 0)
@@ -397,6 +399,14 @@ def test_pickle_detached_values_and_write_batches(tmp_path: Path) -> None:
     assert _roundtrip(raw.current_schema()).column_families[0].column_count == 2
     assert _roundtrip(raw.metrics())[0].name == raw.metrics()[0].name
     raw.close()
+
+    restored = _roundtrip(usage)
+    assert isinstance(restored, pycobble.MemoryUsage)
+    assert restored.block_cache_size_bytes == usage.block_cache_size_bytes
+    assert restored.block_cache_used_bytes == usage.block_cache_used_bytes
+    assert restored.memtable_buffer_count == usage.memtable_buffer_count
+    assert restored.memtable_budget_bytes == usage.memtable_budget_bytes
+    assert restored.memtable_used_bytes == usage.memtable_used_bytes
 
     structured = pycobble.StructuredSingleDb.open(_config(tmp_path / "structured-results"))
     builder = structured.update_schema()

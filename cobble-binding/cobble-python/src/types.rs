@@ -29,6 +29,41 @@ impl From<MemoryUsage> for PyMemoryUsage {
     }
 }
 
+type PickledMemoryUsage = (i64, i64, usize, i64, i64);
+
+#[pymethods]
+impl PyMemoryUsage {
+    #[staticmethod]
+    fn _restore(
+        block_cache_size_bytes: i64,
+        block_cache_used_bytes: i64,
+        memtable_buffer_count: usize,
+        memtable_budget_bytes: i64,
+        memtable_used_bytes: i64,
+    ) -> Self {
+        Self {
+            block_cache_size_bytes,
+            block_cache_used_bytes,
+            memtable_buffer_count,
+            memtable_budget_bytes,
+            memtable_used_bytes,
+        }
+    }
+
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<PickleReduction<PickledMemoryUsage>> {
+        Ok((
+            py.get_type::<Self>().getattr("_restore")?.unbind(),
+            (
+                self.block_cache_size_bytes,
+                self.block_cache_used_bytes,
+                self.memtable_buffer_count,
+                self.memtable_budget_bytes,
+                self.memtable_used_bytes,
+            ),
+        ))
+    }
+}
+
 pub(crate) fn owns_db_exclusively<T>(db: &Arc<T>, active_builders: Option<&AtomicUsize>) -> bool {
     Arc::strong_count(db) == 1
         && active_builders.is_none_or(|count| count.load(Ordering::Acquire) == 0)
