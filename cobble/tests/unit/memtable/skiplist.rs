@@ -96,11 +96,19 @@ fn combined_missing_insert_matches_append_order_and_encoding() {
     let mut combined = SkiplistMemtable::with_capacity(64 * 1024);
     let mut reference = SkiplistMemtable::with_capacity(64 * 1024);
     let value = RefValue::new(vec![Some(RefColumn::new(ValueType::Put, b"value"))]);
+    let mut encoded_value = vec![0; value.encoded_len(1)];
+    encode_value_ref_into(&value, 1, &mut encoded_value.as_mut_slice());
     for index in 0..257 {
         let key_bytes = format!("shared-prefix-0123456789-{:03}", index * 73 % 257);
-        let key = RefKey::new((index % 3) as u16, key_bytes.as_bytes());
+        let key = RefKey::new_with_column_family(
+            (index % 3) as u16,
+            (index % 5) as u8,
+            &key_bytes.as_bytes()[index % 25..],
+        );
         combined.put_ref_or_replace(&key, &value, 1, 0).unwrap();
-        reference.put_ref(&key, &value, 1).unwrap();
+        let mut encoded_key = vec![0; key.encoded_len()];
+        encode_key_ref_into(&key, &mut encoded_key.as_mut_slice());
+        reference.put(&encoded_key, &encoded_value).unwrap();
     }
     assert_eq!(combined.data_end, reference.data_end);
     assert_eq!(combined.next_ordinal, reference.next_ordinal);
@@ -169,7 +177,10 @@ fn combined_insert_preserves_sealed_prefix_and_replaces_at_seal_boundary() {
 
 #[test]
 fn combined_full_table_replaces_but_failed_insert_leaves_all_state_unchanged() {
-    let key = RefKey::new(0, b"key");
+    let key_data = [b'k'; 512];
+    let mut nearby_data = key_data;
+    nearby_data[key_data.len() - 1] = b'l';
+    let key = RefKey::new_with_column_family(42, 3, &key_data);
     let old = RefValue::new(vec![Some(RefColumn::new(ValueType::Put, b"old"))]);
     let new = RefValue::new(vec![Some(RefColumn::new(ValueType::Put, b"new"))]);
     let capacity = SkiplistMemtable::entry_size(key.encoded_len(), old.encoded_len(1))
@@ -186,7 +197,12 @@ fn combined_full_table_replaces_but_failed_insert_leaves_all_state_unchanged() {
         mem.next_ordinal,
     );
     let before_buffer = mem.buffer.clone();
-    for (failed_key, seal) in [(RefKey::new(0, b"missing"), 0), (key, mem.data_offset())] {
+    for (failed_key, seal) in [
+        (RefKey::new_with_column_family(42, 3, &nearby_data), 0),
+        (RefKey::new_with_column_family(42, 4, &key_data), 0),
+        (RefKey::new_with_column_family(43, 3, &key_data), 0),
+        (key, mem.data_offset()),
+    ] {
         assert!(matches!(
             mem.put_ref_or_replace(&failed_key, &new, 1, seal),
             Err(Error::MemtableFull { .. })
@@ -263,8 +279,9 @@ fn assert_compare_matches_full_key_ordering(keys: &[&[u8]]) {
         assert_ne!(node, NULL_OFFSET);
         assert_eq!(mem.node_key(node), Some(stored_key));
         for &target in keys {
+            let (prefix, tail) = target.split_at(NODE_KEY_PREFIX_SIZE.min(target.len()));
             assert_eq!(
-                mem.compare_node_key(node, target),
+                mem.compare_node_key(node, prefix, tail),
                 Some(stored_key.cmp(target)),
                 "stored {:?}, target {:?}",
                 stored_key,
@@ -363,7 +380,7 @@ fn predecessor_search_matches_lower_bound_for_missing_and_present_keys() {
         };
         assert_eq!(lower_bound_key, expected_lower_bound, "target {:?}", target);
 
-        let update = mem.find_predecessors_for_key(target);
+        let update = mem.find_predecessors_for_key(target, &[]);
         let predecessor = update[0];
         let predecessor_key = if predecessor == NULL_OFFSET {
             None

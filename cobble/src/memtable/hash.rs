@@ -27,13 +27,6 @@ pub(crate) struct HashMemtable {
     reclaimer: Option<MemtableReclaimer>,
 }
 
-struct MemtableValueIter<'a> {
-    mem: &'a HashMemtable,
-    key: Vec<u8>,
-    hash: u64,
-    next_node: u32,
-}
-
 impl HashMemtable {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         let bucket_count = Self::default_bucket_count(capacity);
@@ -127,11 +120,11 @@ impl HashMemtable {
         }
     }
 
-    fn hash_key(key: &[u8]) -> u64 {
+    fn hash_key(prefix: &[u8], key: &[u8]) -> u64 {
         const FNV_OFFSET: u64 = 0xcbf29ce484222325;
         const FNV_PRIME: u64 = 0x100000001b3;
         let mut hash = FNV_OFFSET;
-        for &b in key {
+        for &b in prefix.iter().chain(key) {
             hash ^= b as u64;
             hash = hash.wrapping_mul(FNV_PRIME);
         }
@@ -190,33 +183,36 @@ impl HashMemtable {
         (start, start + 8)
     }
 
-    fn latest_entry_offset(&self, key: &[u8]) -> Option<usize> {
-        let hash = Self::hash_key(key);
-        let bucket = self.bucket_index_from_hash(hash);
-        let mut node_off = self.bucket_head(bucket);
-        while node_off != u32::MAX {
-            let start = node_off as usize;
-            if start + Self::index_entry_size() > self.buffer.len() {
-                return None;
-            }
-            let mut node_slice = &self.buffer[start..start + Self::index_entry_size()];
-            let node_hash = node_slice.get_u64();
-            let entry_offset = node_slice.get_u32() as usize;
-            let next = node_slice.get_u32();
-            if node_hash == hash && entry_offset + 8 <= self.data_end {
-                let mut header = &self.buffer[entry_offset..entry_offset + 8];
-                let key_len = header.get_u32() as usize;
-                let value_len = header.get_u32() as usize;
-                let entry_end = entry_offset.checked_add(Self::entry_size(key_len, value_len))?;
-                if entry_end <= self.data_end
-                    && self.buffer[entry_offset + 8..entry_offset + 8 + key_len] == *key
+    /// Walk matching versions newest first. Reads already have a contiguous key;
+    /// replacements borrow the same bytes as a storage prefix and a user key.
+    fn matching_entries<'a>(
+        &'a self,
+        prefix: &[u8],
+        key: &[u8],
+    ) -> impl Iterator<Item = (usize, &'a [u8])> {
+        let hash = Self::hash_key(prefix, key);
+        let mut next = self.bucket_head(self.bucket_index_from_hash(hash));
+        std::iter::from_fn(move || {
+            while next != u32::MAX {
+                let start = next as usize;
+                let mut node = self.buffer.get(start..start + Self::index_entry_size())?;
+                let node_hash = node.get_u64();
+                let offset = node.get_u32() as usize;
+                next = node.get_u32();
+                if node_hash != hash || offset + 8 > self.data_end {
+                    continue;
+                }
+                let mut entry = &self.buffer[offset..self.data_end];
+                let key_len = entry.get_u32() as usize;
+                let value_len = entry.get_u32() as usize;
+                if key_len + value_len <= entry.len()
+                    && entry[..key_len].strip_prefix(prefix) == Some(key)
                 {
-                    return Some(entry_offset);
+                    return Some((offset, &entry[key_len..key_len + value_len]));
                 }
             }
-            node_off = next;
-        }
-        None
+            None
+        })
     }
 
     fn bucket_head(&self, bucket: usize) -> u32 {
@@ -286,16 +282,8 @@ impl HashMemtable {
         MemtableKvIterator::new(entries)
     }
 
-    fn get_all(&self, key: &[u8]) -> MemtableValueIter<'_> {
-        let hash = Self::hash_key(key);
-        let hash_bucket = self.bucket_index_from_hash(hash);
-        let head = self.bucket_head(hash_bucket);
-        MemtableValueIter {
-            mem: self,
-            key: key.to_vec(),
-            hash,
-            next_node: head,
-        }
+    fn get_all<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a [u8]> {
+        self.matching_entries(&[], key).map(|(_, value)| value)
     }
 }
 
@@ -304,7 +292,7 @@ impl Memtable for HashMemtable {
         let data_len = Self::entry_size(key.len(), value.len());
         self.has_space(data_len)?;
         let data_offset = self.write_data(key, value);
-        let hash = Self::hash_key(key);
+        let hash = Self::hash_key(&[], key);
         let bucket = self.bucket_index_from_hash(hash);
         self.install_index(bucket, hash, data_offset as u32);
         Ok(())
@@ -322,38 +310,14 @@ impl Memtable for HashMemtable {
         self.has_space(data_len)?;
         let (data_offset, key_offset) =
             self.write_data_ref(key, value, num_columns, key_len, value_len);
-        let hash = Self::hash_key(&self.buffer[key_offset..key_offset + key_len]);
+        let hash = Self::hash_key(&[], &self.buffer[key_offset..key_offset + key_len]);
         let bucket = self.bucket_index_from_hash(hash);
         self.install_index(bucket, hash, data_offset as u32);
         Ok(())
     }
 
     fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        let hash = Self::hash_key(key);
-        let bucket = self.bucket_index_from_hash(hash);
-        let mut node_off = self.bucket_head(bucket);
-        while node_off != u32::MAX {
-            let start = node_off as usize;
-            if start + Self::index_entry_size() > self.buffer.len() {
-                break;
-            }
-            let mut node_slice = &self.buffer[start..start + Self::index_entry_size()];
-            let h = node_slice.get_u64();
-            let key_off = node_slice.get_u32() as usize;
-            let next = node_slice.get_u32();
-            if h == hash && key_off + 8 <= self.data_end {
-                let mut slice = &self.buffer[key_off..self.data_end];
-                let key_len = slice.get_u32() as usize;
-                let value_len = slice.get_u32() as usize;
-                if key_len + value_len <= slice.remaining() && slice[..key_len] == *key {
-                    let value_start = key_len;
-                    let value_end = value_start + value_len;
-                    return Some(&slice[value_start..value_end]);
-                }
-            }
-            node_off = next;
-        }
-        None
+        self.get_all(key).next()
     }
 
     fn visit_values_until<F>(&self, key: &[u8], mut visitor: F) -> Result<ControlFlow<()>>
@@ -404,24 +368,18 @@ impl Memtable for HashMemtable {
         num_columns: usize,
         sealed_data_end: usize,
     ) -> Result<()> {
-        let key_len = key.encoded_len();
-        let mut encoded_key = vec![0; key_len];
-        encode_key_ref_into(key, &mut encoded_key.as_mut_slice());
-        let Some(entry_offset) = self.latest_entry_offset(&encoded_key) else {
+        let latest = self
+            .matching_entries(&key.encoded_prefix(), key.data())
+            .next();
+        let Some((entry_offset, stored)) = latest else {
             return self.put_ref(key, value, num_columns);
         };
-        if entry_offset < sealed_data_end {
-            return self.put_ref(key, value, num_columns);
-        }
-        let mut header = &self.buffer[entry_offset..entry_offset + 8];
-        let stored_key_len = header.get_u32() as usize;
-        let stored_value_len = header.get_u32() as usize;
         let value_len = value.encoded_len(num_columns);
-        if stored_key_len != key_len || stored_value_len != value_len {
+        if entry_offset < sealed_data_end || stored.len() != value_len {
             return self.put_ref(key, value, num_columns);
         }
-        let value_start = entry_offset + 8 + stored_key_len;
-        let mut value_buf = &mut self.buffer[value_start..value_start + stored_value_len];
+        let value_start = entry_offset + 8 + key.encoded_len();
+        let mut value_buf = &mut self.buffer[value_start..value_start + value_len];
         encode_value_ref_into(value, num_columns, &mut value_buf);
         Ok(())
     }
@@ -433,36 +391,6 @@ impl Memtable for HashMemtable {
     }
 
     type KvIter<'a> = MemtableKvIterator<'a>;
-}
-
-impl<'a> Iterator for MemtableValueIter<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.next_node != u32::MAX {
-            let start = self.next_node as usize;
-            if start + HashMemtable::index_entry_size() > self.mem.buffer.len() {
-                self.next_node = u32::MAX;
-                return None;
-            }
-            let mut node_slice = &self.mem.buffer[start..start + HashMemtable::index_entry_size()];
-            let h = node_slice.get_u64();
-            let key_off = node_slice.get_u32() as usize;
-            let next = node_slice.get_u32();
-            self.next_node = next;
-            if h == self.hash && key_off + 8 <= self.mem.data_end {
-                let mut slice = &self.mem.buffer[key_off..self.mem.data_end];
-                let key_len = slice.get_u32() as usize;
-                let value_len = slice.get_u32() as usize;
-                if key_len + value_len <= slice.remaining() && slice[..key_len] == self.key {
-                    let value_start = key_len;
-                    let value_end = value_start + value_len;
-                    return Some(&slice[value_start..value_end]);
-                }
-            }
-        }
-        None
-    }
 }
 
 impl Drop for HashMemtable {

@@ -423,6 +423,11 @@ impl<'a> RefKey<'a> {
     pub(crate) fn encoded_len(&self) -> usize {
         ENCODED_KEY_PREFIX_BYTES + self.data.len()
     }
+
+    pub(crate) fn encoded_prefix(&self) -> [u8; ENCODED_KEY_PREFIX_BYTES] {
+        let [hi, lo] = encode_bucket_prefix(self.bucket);
+        [hi, lo, self.column_family]
+    }
 }
 
 impl Column {

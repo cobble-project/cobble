@@ -4,12 +4,14 @@ use crate::r#type::{RefColumn, ValueType};
 
 #[test]
 fn inplace_replace_latest_requires_equal_length_and_unsealed_entry() {
-    let mut mem = HashMemtable::with_capacity(1024);
-    let key = RefKey::new(0, b"key");
+    let mut mem = HashMemtable::with_capacity_and_buckets(1024, 1);
+    let key = RefKey::new_with_column_family(0x1234, 7, b"key");
     let old = RefValue::new(vec![Some(RefColumn::new(ValueType::Put, b"old"))]);
     let new = RefValue::new(vec![Some(RefColumn::new(ValueType::Put, b"new"))]);
     let shorter = RefValue::new(vec![Some(RefColumn::new(ValueType::Put, b"x"))]);
     mem.put_ref(&key, &old, 1).unwrap();
+    let neighbor = RefKey::new_with_column_family(0x1234, 8, key.data());
+    mem.put_ref(&neighbor, &old, 1).unwrap();
     let offset = mem.data_offset();
     mem.put_ref_or_replace(&key, &new, 1, 0).unwrap();
     assert_eq!(mem.data_offset(), offset);

@@ -4,8 +4,9 @@ use crate::r#type::{RefColumn, RefKey, RefValue, ValueType};
 
 #[test]
 fn inplace_replace_last_entry_can_shrink_but_not_rewrite_an_older_entry() {
-    let mut mem = VecMemtable::with_capacity(1024);
-    let key = RefKey::new(0, b"key");
+    let mut mem = VecMemtable::with_capacity(4096);
+    let key_data = [b'k'; 512];
+    let key = RefKey::new_with_column_family(42, 3, &key_data);
     let old = RefValue::new(vec![Some(RefColumn::new(ValueType::Put, b"long"))]);
     let short = RefValue::new(vec![Some(RefColumn::new(ValueType::Put, b"x"))]);
     mem.put_ref(&key, &old, 1).unwrap();
@@ -17,12 +18,19 @@ fn inplace_replace_last_entry_can_shrink_but_not_rewrite_an_older_entry() {
     let mut expected_value = vec![0; short.encoded_len(1)];
     encode_value_ref_into(&short, 1, &mut expected_value.as_mut_slice());
     assert_eq!(mem.get(&encoded_key), Some(expected_value.as_slice()));
-    let other_key = RefKey::new(0, b"other");
+    let other_key = RefKey::new_with_column_family(42, 4, &key_data);
     let other = RefValue::new(vec![Some(RefColumn::new(ValueType::Put, b"value"))]);
-    mem.put_ref(&other_key, &other, 1).unwrap();
+    let before_other = mem.data_offset();
+    mem.put_ref_or_replace(&other_key, &other, 1, 0).unwrap();
+    assert!(mem.data_offset() > before_other);
     let after_append = mem.data_offset();
     mem.put_ref_or_replace(&key, &old, 1, 0).unwrap();
     assert!(mem.data_offset() > after_append);
+    assert_eq!(mem.get_all(&encoded_key).count(), 2);
+    let other_bucket = RefKey::new_with_column_family(43, 3, &key_data);
+    let before_bucket = mem.data_offset();
+    mem.put_ref_or_replace(&other_bucket, &short, 1, 0).unwrap();
+    assert!(mem.data_offset() > before_bucket);
     assert_eq!(mem.get_all(&encoded_key).count(), 2);
 }
 

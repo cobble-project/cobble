@@ -372,26 +372,42 @@ impl SkiplistMemtable {
         Some(left_second.cmp(&right_second))
     }
 
-    fn compare_node_key(&self, node: u32, key: &[u8]) -> Option<Ordering> {
+    fn split_ref_key<'a>(
+        key: &'a RefKey<'_>,
+        prefix: &'a mut [u8; NODE_KEY_PREFIX_SIZE],
+    ) -> (&'a [u8], &'a [u8]) {
+        let encoded_prefix = key.encoded_prefix();
+        let (prefix_start, prefix_end) = prefix.split_at_mut(encoded_prefix.len());
+        prefix_start.copy_from_slice(&encoded_prefix);
+        let prefix_end_len = prefix_end.len().min(key.data().len());
+        let (data_prefix, tail) = key.data().split_at(prefix_end_len);
+        prefix_end[..prefix_end_len].copy_from_slice(data_prefix);
+        (&prefix[..encoded_prefix.len() + prefix_end_len], tail)
+    }
+
+    // The probe carries exactly the bytes used for the cached-prefix comparison. Its
+    // remaining bytes are borrowed from either a raw encoded key or the RefKey payload.
+    fn compare_node_key(&self, node: u32, prefix: &[u8], tail: &[u8]) -> Option<Ordering> {
         let node_key_len = self.node_key_len(node)?;
-        let prefix_len = NODE_KEY_PREFIX_SIZE.min(node_key_len).min(key.len());
+        let prefix_len = node_key_len.min(prefix.len());
         let node_prefix = self.node_key_prefix(node)?;
         let prefix_cmp = if prefix_len == U64_PREFIX_SIZE || prefix_len == NODE_KEY_PREFIX_SIZE {
-            Self::compare_u64_prefixes(&node_prefix[..prefix_len], &key[..prefix_len])?
+            Self::compare_u64_prefixes(&node_prefix[..prefix_len], &prefix[..prefix_len])?
         } else {
-            node_prefix[..prefix_len].cmp(&key[..prefix_len])
+            node_prefix[..prefix_len].cmp(&prefix[..prefix_len])
         };
         if prefix_cmp != Ordering::Equal {
             return Some(prefix_cmp);
         }
-        if node_key_len <= prefix_len && key.len() <= prefix_len {
-            return Some(node_key_len.cmp(&key.len()));
+        if node_key_len == prefix_len || tail.is_empty() {
+            return Some(node_key_len.cmp(&(prefix.len() + tail.len())));
         }
         let node_key = self.node_key(node)?;
-        Some(node_key[prefix_len..].cmp(&key[prefix_len..]))
+        Some(node_key[prefix_len..].cmp(tail))
     }
 
     fn find_greater_or_equal_node(&self, key: &[u8]) -> u32 {
+        let (prefix, tail) = key.split_at(key.len().min(NODE_KEY_PREFIX_SIZE));
         let mut current = NULL_OFFSET;
         let mut last_bigger = NULL_OFFSET;
         for level in (0..self.max_height).rev() {
@@ -400,7 +416,7 @@ impl SkiplistMemtable {
                 if next == NULL_OFFSET || next == last_bigger {
                     break;
                 }
-                match self.compare_node_key(next, key) {
+                match self.compare_node_key(next, prefix, tail) {
                     Some(Ordering::Less) => current = next,
                     Some(Ordering::Equal | Ordering::Greater) | None => {
                         last_bigger = next;
@@ -416,7 +432,7 @@ impl SkiplistMemtable {
         }
     }
 
-    fn find_predecessors_for_key(&self, key: &[u8]) -> [u32; MAX_HEIGHT] {
+    fn find_predecessors_for_key(&self, prefix: &[u8], tail: &[u8]) -> [u32; MAX_HEIGHT] {
         let mut update = [NULL_OFFSET; MAX_HEIGHT];
         let mut current = NULL_OFFSET;
         let mut last_not_after = NULL_OFFSET;
@@ -426,7 +442,7 @@ impl SkiplistMemtable {
                 if next == NULL_OFFSET || next == last_not_after {
                     break;
                 }
-                match self.compare_node_key(next, key) {
+                match self.compare_node_key(next, prefix, tail) {
                     Some(Ordering::Less) => current = next,
                     Some(Ordering::Equal | Ordering::Greater) | None => {
                         last_not_after = next;
@@ -448,13 +464,15 @@ impl SkiplistMemtable {
         entry_offset: usize,
         key_start: usize,
         key_len: usize,
-        key: &[u8],
         height: usize,
     ) -> Result<u32> {
         let node_size = Self::node_size(height);
         let node_start = self.alloc_arena(node_size)?;
         let node = u32::try_from(node_start)
             .map_err(|_| Error::InvalidState("memtable node offset exceeds u32".to_string()))?;
+        let mut key_prefix = [0u8; NODE_KEY_PREFIX_SIZE];
+        let prefix_len = key_len.min(NODE_KEY_PREFIX_SIZE);
+        key_prefix[..prefix_len].copy_from_slice(&self.buffer[key_start..key_start + prefix_len]);
         let mut slice = &mut self.buffer[node_start..node_start + node_size];
         slice.put_u32_le(
             u32::try_from(entry_offset)
@@ -470,9 +488,6 @@ impl SkiplistMemtable {
         );
         slice.put_u8(height as u8);
         slice.put_slice(&[0u8; 3]);
-        let mut key_prefix = [0u8; NODE_KEY_PREFIX_SIZE];
-        let prefix_len = key.len().min(NODE_KEY_PREFIX_SIZE);
-        key_prefix[..prefix_len].copy_from_slice(&key[..prefix_len]);
         slice.put_slice(&key_prefix);
         for _ in 0..height {
             slice.put_u32_le(NULL_OFFSET);
@@ -513,12 +528,12 @@ impl SkiplistMemtable {
 
     fn append_ref_with_predecessors(
         &mut self,
-        encoded_key: &[u8],
+        key: &RefKey<'_>,
         value: &RefValue<'_>,
         num_columns: usize,
         update: &[u32; MAX_HEIGHT],
     ) -> Result<()> {
-        let key_len = encoded_key.len();
+        let key_len = key.encoded_len();
         let value_len = value.encoded_len(num_columns);
         let ordinal = self.next_ordinal;
         let height = Self::choose_height(ordinal);
@@ -530,13 +545,13 @@ impl SkiplistMemtable {
         let mut slice = &mut self.buffer[start..end];
         slice.put_u32_le(key_len as u32);
         slice.put_u32_le(value_len as u32);
-        slice.put_slice(encoded_key);
+        encode_key_ref_into(key, &mut slice);
         encode_value_ref_into(value, num_columns, &mut slice);
         self.data_end = end;
         let key_start = start
             .checked_add(8)
             .ok_or_else(|| Error::InvalidState("key start overflow".to_string()))?;
-        let node = self.alloc_node(start, key_start, key_len, encoded_key, height)?;
+        let node = self.alloc_node(start, key_start, key_len, height)?;
         self.link_node(node, height, update)?;
         self.next_ordinal = self
             .next_ordinal
@@ -553,12 +568,13 @@ impl Memtable for SkiplistMemtable {
         let data_len = Self::entry_size(key.len(), value.len());
         let node_len = Self::node_size(height);
         self.has_space(data_len + node_len)?;
-        let update = self.find_predecessors_for_key(key);
+        let (prefix, tail) = key.split_at(key.len().min(NODE_KEY_PREFIX_SIZE));
+        let update = self.find_predecessors_for_key(prefix, tail);
         let entry_offset = self.write_data(key, value);
         let key_start = entry_offset
             .checked_add(8)
             .ok_or_else(|| Error::InvalidState("key start overflow".to_string()))?;
-        let node = self.alloc_node(entry_offset, key_start, key.len(), key, height)?;
+        let node = self.alloc_node(entry_offset, key_start, key.len(), height)?;
         self.link_node(node, height, &update)?;
         self.next_ordinal = self
             .next_ordinal
@@ -573,12 +589,10 @@ impl Memtable for SkiplistMemtable {
         value: &RefValue<'_>,
         num_columns: usize,
     ) -> Result<()> {
-        let key_len = key.encoded_len();
-        let mut encoded_key = vec![0u8; key_len];
-        let mut key_slice = encoded_key.as_mut_slice();
-        encode_key_ref_into(key, &mut key_slice);
-        let update = self.find_predecessors_for_key(&encoded_key);
-        self.append_ref_with_predecessors(&encoded_key, value, num_columns, &update)
+        let mut key_prefix = [0; NODE_KEY_PREFIX_SIZE];
+        let (prefix, tail) = Self::split_ref_key(key, &mut key_prefix);
+        let update = self.find_predecessors_for_key(prefix, tail);
+        self.append_ref_with_predecessors(key, value, num_columns, &update)
     }
 
     fn get(&self, key: &[u8]) -> Option<&[u8]> {
@@ -649,17 +663,16 @@ impl Memtable for SkiplistMemtable {
         sealed_data_end: usize,
     ) -> Result<()> {
         let key_len = key.encoded_len();
-        let mut encoded_key = vec![0; key_len];
-        encode_key_ref_into(key, &mut encoded_key.as_mut_slice());
+        let mut key_prefix = [0; NODE_KEY_PREFIX_SIZE];
+        let (prefix, tail) = Self::split_ref_key(key, &mut key_prefix);
         // The predecessor splice and candidate stay inside this exclusive borrow. Appending a
         // duplicate before the first equal key preserves latest-first ordering.
-        let update = self.find_predecessors_for_key(&encoded_key);
+        let update = self.find_predecessors_for_key(prefix, tail);
         let node = self.level_next(update[0], 0);
         if node != NULL_OFFSET
-            && self.node_key(node) == Some(encoded_key.as_slice())
+            && self.node_key(node).and_then(|key| key.strip_prefix(prefix)) == Some(tail)
             && let Some(entry_offset) = self.node_entry_offset(node)
             && entry_offset >= sealed_data_end
-            && self.node_key_len(node) == Some(key_len)
             && let Some(stored_value_len) = self.read_u32_le(entry_offset + 4)
             && stored_value_len as usize == value.encoded_len(num_columns)
         {
@@ -669,7 +682,7 @@ impl Memtable for SkiplistMemtable {
             encode_value_ref_into(value, num_columns, &mut value_buf);
             return Ok(());
         }
-        self.append_ref_with_predecessors(&encoded_key, value, num_columns, &update)
+        self.append_ref_with_predecessors(key, value, num_columns, &update)
     }
 
     fn iter(&self) -> Self::KvIter<'_> {

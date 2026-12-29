@@ -18,12 +18,6 @@ pub(crate) struct VecMemtable {
     reclaimer: Option<MemtableReclaimer>,
 }
 
-struct MemtableValueIter<'a> {
-    mem: &'a VecMemtable,
-    key: Vec<u8>,
-    next_idx: usize,
-}
-
 /// Appends one entry in the canonical Vec memtable stream format.
 ///
 /// The WAL uses this same append-only representation so replayed entries follow the identical
@@ -138,12 +132,13 @@ impl VecMemtable {
         Ok(())
     }
 
-    fn get_all(&self, key: &[u8]) -> MemtableValueIter<'_> {
-        MemtableValueIter {
-            mem: self,
-            key: key.to_vec(),
-            next_idx: self.entries.len(),
-        }
+    fn get_all<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a [u8]> {
+        self.entries
+            .iter()
+            .rev()
+            .filter_map(move |(entry_key, value)| {
+                (entry_key.as_ref() == key).then_some(value.as_ref())
+            })
     }
 }
 
@@ -184,11 +179,7 @@ impl Memtable for VecMemtable {
     }
 
     fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|(entry_key, _)| entry_key.as_ref() == key)
-            .map(|(_, value)| value.as_ref())
+        self.get_all(key).next()
     }
 
     fn visit_values_until<F>(&self, key: &[u8], mut visitor: F) -> Result<ControlFlow<()>>
@@ -284,13 +275,7 @@ impl Memtable for VecMemtable {
         if entry_start < sealed_data_end {
             return self.put_ref(key, value, num_columns);
         }
-        let key_len = key.encoded_len();
-        if last_key.len() != key_len {
-            return self.put_ref(key, value, num_columns);
-        }
-        let mut encoded_key = vec![0; key_len];
-        encode_key_ref_into(key, &mut encoded_key.as_mut_slice());
-        if last_key.as_ref() != encoded_key {
+        if last_key.strip_prefix(&key.encoded_prefix()) != Some(key.data()) {
             return self.put_ref(key, value, num_columns);
         }
         let value_len = value.encoded_len(num_columns);
@@ -321,21 +306,6 @@ impl Memtable for VecMemtable {
         = MemtableKvIterator<'a>
     where
         Self: 'a;
-}
-
-impl<'a> Iterator for MemtableValueIter<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.next_idx > 0 {
-            self.next_idx -= 1;
-            let (entry_key, entry_value) = &self.mem.entries[self.next_idx];
-            if entry_key.as_ref() == self.key.as_slice() {
-                return Some(entry_value.as_ref());
-            }
-        }
-        None
-    }
 }
 
 impl Drop for VecMemtable {

@@ -25,7 +25,7 @@
 use crate::error::{Error, Result};
 use crate::r#type::{
     Column, ENCODED_KEY_BUCKET_BYTES, ENCODED_KEY_PREFIX_BYTES, Key, RefColumn, RefKey, RefValue,
-    Value, ValueType, decode_bucket_prefix, encode_bucket_prefix,
+    Value, ValueType, decode_bucket_prefix,
 };
 use crate::util::column_mask_last_byte;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -80,8 +80,7 @@ pub(crate) fn encode_key(key: &Key) -> Bytes {
 }
 
 pub(crate) fn encode_key_ref_into(key: &RefKey<'_>, buf: &mut impl BufMut) {
-    buf.put_slice(&encode_bucket_prefix(key.bucket()));
-    buf.put_u8(key.column_family());
+    buf.put_slice(&key.encoded_prefix());
     buf.put_slice(key.data());
 }
 
