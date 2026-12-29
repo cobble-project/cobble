@@ -40,7 +40,9 @@ pub struct WriteOptions {
     /// Disabling this keeps the write immediately visible in the current process, but a crash
     /// may lose the not-yet-published WAL tail.
     pub await_durable: bool,
-    cached_column_family_id: Arc<ArcSwapOption<ColumnFamilyCacheEntry>>,
+    // A default or TTL-only policy needs no name lookup. Only options bound to a
+    // family or layout own a cache, shared by their per-write policy overrides.
+    cached_column_family_id: Option<Arc<ArcSwapOption<ColumnFamilyCacheEntry>>>,
     schema_binding: Option<Arc<ColumnFamilySchemaBinding>>,
 }
 
@@ -91,21 +93,12 @@ impl WriteOptions {
     pub fn with_ttl(ttl_seconds: u32) -> Self {
         Self {
             ttl_seconds: Some(ttl_seconds),
-            column_family: None,
-            await_durable: true,
-            cached_column_family_id: Arc::new(ArcSwapOption::empty()),
-            schema_binding: None,
+            ..Self::default()
         }
     }
 
     pub fn with_column_family(column_family: impl Into<String>) -> Self {
-        Self {
-            ttl_seconds: None,
-            column_family: Some(column_family.into()),
-            await_durable: true,
-            cached_column_family_id: Arc::new(ArcSwapOption::empty()),
-            schema_binding: None,
-        }
+        Self::default().bound_to_column_family(column_family)
     }
 
     /// Sets whether a WAL-backed write waits for durable publication before returning.
@@ -120,7 +113,7 @@ impl WriteOptions {
             ttl_seconds: self.ttl_seconds,
             column_family: Some(column_family.into()),
             await_durable: self.await_durable,
-            cached_column_family_id: Arc::new(ArcSwapOption::empty()),
+            cached_column_family_id: Some(Arc::new(ArcSwapOption::empty())),
             schema_binding: self.schema_binding.clone(),
         }
     }
@@ -136,7 +129,7 @@ impl WriteOptions {
             options,
             num_columns,
         }));
-        self.cached_column_family_id = Arc::new(ArcSwapOption::empty());
+        self.cached_column_family_id = Some(Arc::new(ArcSwapOption::empty()));
         self
     }
 
@@ -145,8 +138,11 @@ impl WriteOptions {
     }
 
     pub(crate) fn resolve_column_family_id_cached(&self, schema: &Schema) -> Result<u8> {
+        let Some(cache) = &self.cached_column_family_id else {
+            return schema.resolve_column_family_id(self.column_family());
+        };
         let schema_version = schema.version();
-        if let Some(cache) = self.cached_column_family_id.load_full()
+        if let Some(cache) = cache.load_full()
             && cache.schema_version == schema_version
         {
             return Ok(cache.column_family_id);
@@ -155,11 +151,10 @@ impl WriteOptions {
         if let Some(binding) = &self.schema_binding {
             binding.validate(schema, column_family_id)?;
         }
-        self.cached_column_family_id
-            .store(Some(Arc::new(ColumnFamilyCacheEntry {
-                schema_version,
-                column_family_id,
-            })));
+        cache.store(Some(Arc::new(ColumnFamilyCacheEntry {
+            schema_version,
+            column_family_id,
+        })));
         Ok(column_family_id)
     }
 
@@ -245,7 +240,7 @@ impl Default for WriteOptions {
             ttl_seconds: None,
             column_family: None,
             await_durable: true,
-            cached_column_family_id: Arc::new(ArcSwapOption::empty()),
+            cached_column_family_id: None,
             schema_binding: None,
         }
     }

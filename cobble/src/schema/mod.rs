@@ -161,8 +161,8 @@ fn build_column_family_name_index(column_families: &[ColumnFamily]) -> HashMap<S
         .collect()
 }
 
-fn normalize_column_family_name(name: impl Into<String>) -> Result<String> {
-    let normalized = name.into().trim().to_string();
+fn normalize_column_family_name(name: &str) -> Result<&str> {
+    let normalized = name.trim();
     if normalized.is_empty() {
         return Err(Error::InvalidState(
             "column family name cannot be empty".to_string(),
@@ -311,11 +311,10 @@ impl Schema {
     pub(crate) fn resolve_column_family_id(&self, column_family: Option<&str>) -> Result<u8> {
         match column_family {
             Some(name) => {
-                let normalized = normalize_column_family_name(name.to_string())?;
-                self.column_family_id_by_name(normalized.as_str())
-                    .ok_or_else(|| {
-                        Error::IoError(format!("Unknown column family '{}'", normalized))
-                    })
+                let normalized = normalize_column_family_name(name)?;
+                self.column_family_id_by_name(normalized).ok_or_else(|| {
+                    Error::IoError(format!("Unknown column family '{}'", normalized))
+                })
             }
             None => Ok(DEFAULT_COLUMN_FAMILY_ID),
         }

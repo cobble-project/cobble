@@ -318,8 +318,8 @@ impl SchemaBuilder {
     }
 
     fn ensure_column_family(&mut self, name: &str) -> Result<u8> {
-        let normalized = normalize_column_family_name(name.to_string())?;
-        if let Some(id) = self.column_family_id_by_name(normalized.as_str()) {
+        let normalized = normalize_column_family_name(name)?;
+        if let Some(id) = self.column_family_id_by_name(normalized) {
             return Ok(id);
         }
         if self.column_families.len() >= MAX_COLUMN_FAMILY_COUNT {
@@ -336,12 +336,13 @@ impl SchemaBuilder {
         })?;
         self.column_families.push(ColumnFamily::new(
             next_id,
-            normalized.clone(),
+            normalized.to_owned(),
             Vec::new(),
             Vec::new(),
             ColumnFamilyOptions::default(),
         ));
-        self.column_family_name_index.insert(normalized, next_id);
+        self.column_family_name_index
+            .insert(normalized.to_owned(), next_id);
         self.transitions.push(Vec::new());
         self.resolved_transforms.push(HashMap::new());
         Ok(next_id)
@@ -446,11 +447,10 @@ impl SchemaBuilder {
     fn resolve_existing_family_position(&self, column_family: Option<String>) -> Result<usize> {
         let column_family_id = match column_family {
             Some(name) => {
-                let normalized = normalize_column_family_name(name)?;
-                self.column_family_id_by_name(normalized.as_str())
-                    .ok_or_else(|| {
-                        Error::InvalidState(format!("Unknown column family '{}'", normalized))
-                    })
+                let normalized = normalize_column_family_name(&name)?;
+                self.column_family_id_by_name(normalized).ok_or_else(|| {
+                    Error::InvalidState(format!("Unknown column family '{}'", normalized))
+                })
             }
             None => Ok(DEFAULT_COLUMN_FAMILY_ID),
         }?;
