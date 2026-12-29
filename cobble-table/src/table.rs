@@ -9,6 +9,7 @@ use cobble::{
     ColumnFamilyOptions, Config, Db, DbIterator, ReadOnlyDb, ReadOptions, ScanOptions, Schema,
     ShardSnapshotMetadata, ShardSnapshotRef, WriteOptions,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -263,7 +264,7 @@ impl Table {
     /// Initialize rows with other required value fields first; a single-List value row can be
     /// created by append. TTL renewal follows the core's best-effort merge behavior.
     pub fn append(&self, key: &TableKey, field: &str, elements: &[Value]) -> Result<()> {
-        self.append_with_options(key, field, elements, &WriteOptions::default())
+        self.append_with_options(key, field, elements, &self.write_options)
     }
 
     /// Append with the ordinary row TTL and durability options. TTL renewal is best effort,
@@ -340,19 +341,7 @@ impl Table {
         if values.len() != self.typed.compiled.value_types.len() {
             return Err(TableError::codec("value field count does not match schema"));
         }
-        let mut columns = self
-            .typed
-            .compiled
-            .value_types
-            .iter()
-            .zip(values)
-            .map(|(ty, value)| ValueCodec::encode_validated(ty, value))
-            .collect::<Result<Vec<_>>>()?;
-        // Key-only tables still need a physical column to represent row existence.
-        if columns.is_empty() {
-            columns.push(vec![1]);
-        }
-        Ok(columns)
+        encode_value_columns(&self.typed.compiled, values.iter())
     }
 
     /// Read all non-key fields in schema order, without assembling the key fields.
@@ -397,11 +386,18 @@ impl Table {
         Ok(())
     }
 
-    pub(crate) fn rebound_write_options(&self, options: &WriteOptions) -> WriteOptions {
+    /// Always use this table's column family and schema binding. Only a change
+    /// to per-write policy requires an owned copy of the bound options.
+    pub(crate) fn rebound_write_options(&self, options: &WriteOptions) -> Cow<'_, WriteOptions> {
+        if options.ttl_seconds == self.write_options.ttl_seconds
+            && options.await_durable == self.write_options.await_durable
+        {
+            return Cow::Borrowed(&self.write_options);
+        }
         let mut bound = self.write_options.clone();
         bound.ttl_seconds = options.ttl_seconds;
         bound.await_durable = options.await_durable;
-        bound
+        Cow::Owned(bound)
     }
 
     /// Read one row by primary key.
@@ -1149,18 +1145,27 @@ fn encode_table_row(
         &compiled.key_positions,
         compiled.bucket_key_fields,
     )?;
-    let mut values = Vec::with_capacity(compiled.physical_columns);
-    for (position, logical_type) in compiled.value_positions.iter().zip(&compiled.value_types) {
-        values.push(ValueCodec::encode_validated(logical_type, &row[*position])?);
-    }
-    if values.is_empty() {
-        values.push(vec![1]);
-    }
+    let values = encode_value_columns(compiled, compiled.value_positions.iter().map(|&i| &row[i]))?;
     Ok((
         compiled.bucket_hash.bucket(&encoded[..prefix_end]),
         encoded,
         values,
     ))
+}
+
+fn encode_value_columns<'a>(
+    compiled: &CompiledTable,
+    values: impl Iterator<Item = &'a Value>,
+) -> Result<Vec<Vec<u8>>> {
+    let mut columns = Vec::with_capacity(compiled.physical_columns);
+    for (ty, value) in compiled.value_types.iter().zip(values) {
+        columns.push(ValueCodec::encode_validated(ty, value)?);
+    }
+    // Key-only tables still need a physical column to represent row existence.
+    if columns.is_empty() {
+        columns.push(vec![1]);
+    }
+    Ok(columns)
 }
 
 fn assemble_projected_row(
