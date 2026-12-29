@@ -428,6 +428,8 @@ pub fn structured_resolvable_operator_ids() -> Vec<String> {
 ///
 /// Each operation is encoded and written into the inner `cobble::WriteBatch` immediately, so we
 /// avoid a second typed-op staging buffer and an extra conversion pass at flush time.
+/// The `*_bytes` lifetime helpers take an owned [`Bytes`] key. Byte values are
+/// retained directly; list values are encoded once according to the schema.
 pub struct StructuredWriteBatch {
     structured_schema: Arc<StructuredSchema>,
     now_seconds: u32,
@@ -441,6 +443,22 @@ impl StructuredWriteBatch {
             now_seconds,
             inner: WriteBatch::new(),
         }
+    }
+
+    fn encode(
+        &self,
+        column: u16,
+        value: StructuredColumnValue,
+        options: &StructuredWriteOptions,
+    ) -> Result<Bytes> {
+        encode_for_write(
+            &self.structured_schema,
+            options.column_family(),
+            self.now_seconds,
+            column,
+            value,
+            options.ttl_seconds(),
+        )
     }
 
     pub fn put<K, V>(&mut self, bucket: u16, key: K, column: u16, value: V) -> Result<()>
@@ -469,16 +487,44 @@ impl StructuredWriteBatch {
         K: AsRef<[u8]>,
         V: Into<StructuredColumnValue>,
     {
-        let encoded = encode_for_write(
-            &self.structured_schema,
-            options.column_family(),
-            self.now_seconds,
+        self.put_bytes_with_options(
+            bucket,
+            Bytes::copy_from_slice(key.as_ref()),
             column,
-            value.into(),
-            options.ttl_seconds(),
-        )?;
+            value,
+            options,
+        )
+    }
+
+    /// Lifetime helper for [`Self::put`]: transfer the key and structured value to the batch.
+    pub fn put_bytes(
+        &mut self,
+        bucket: u16,
+        key: Bytes,
+        column: u16,
+        value: impl Into<StructuredColumnValue>,
+    ) -> Result<()> {
+        self.put_bytes_with_options(
+            bucket,
+            key,
+            column,
+            value,
+            &StructuredWriteOptions::default(),
+        )
+    }
+
+    /// Lifetime helper for [`Self::put_with_options`]: reuse owned buffers while preserving list encoding.
+    pub fn put_bytes_with_options(
+        &mut self,
+        bucket: u16,
+        key: Bytes,
+        column: u16,
+        value: impl Into<StructuredColumnValue>,
+        options: &StructuredWriteOptions,
+    ) -> Result<()> {
+        let encoded = self.encode(column, value.into(), options)?;
         self.inner
-            .put_with_options(bucket, key, column, encoded, options.as_cobble());
+            .put_bytes_with_options(bucket, key, column, encoded, options.as_cobble());
         Ok(())
     }
 
@@ -519,8 +565,13 @@ impl StructuredWriteBatch {
             options.ttl_seconds(),
             self.now_seconds,
         )?;
-        self.inner
-            .put_with_options(bucket, key, column, encoded, options.as_cobble());
+        self.inner.put_bytes_with_options(
+            bucket,
+            Bytes::copy_from_slice(key.as_ref()),
+            column,
+            encoded,
+            options.as_cobble(),
+        );
         Ok(())
     }
 
@@ -542,6 +593,23 @@ impl StructuredWriteBatch {
     {
         self.inner
             .delete_with_options(bucket, key, column, options.as_cobble());
+    }
+
+    /// Lifetime helper for [`Self::delete`]: move the key into the batch.
+    pub fn delete_bytes(&mut self, bucket: u16, key: Bytes, column: u16) {
+        self.delete_bytes_with_options(bucket, key, column, &StructuredWriteOptions::default());
+    }
+
+    /// Lifetime helper for [`Self::delete_with_options`]: retain the key without copying.
+    pub fn delete_bytes_with_options(
+        &mut self,
+        bucket: u16,
+        key: Bytes,
+        column: u16,
+        options: &StructuredWriteOptions,
+    ) {
+        self.inner
+            .delete_bytes_with_options(bucket, key, column, options.as_cobble());
     }
 
     pub fn merge<K, V>(&mut self, bucket: u16, key: K, column: u16, value: V) -> Result<()>
@@ -570,16 +638,44 @@ impl StructuredWriteBatch {
         K: AsRef<[u8]>,
         V: Into<StructuredColumnValue>,
     {
-        let encoded = encode_for_write(
-            &self.structured_schema,
-            options.column_family(),
-            self.now_seconds,
+        self.merge_bytes_with_options(
+            bucket,
+            Bytes::copy_from_slice(key.as_ref()),
             column,
-            value.into(),
-            options.ttl_seconds(),
-        )?;
+            value,
+            options,
+        )
+    }
+
+    /// Lifetime helper for [`Self::merge`]: transfer the key and structured value to the batch.
+    pub fn merge_bytes(
+        &mut self,
+        bucket: u16,
+        key: Bytes,
+        column: u16,
+        value: impl Into<StructuredColumnValue>,
+    ) -> Result<()> {
+        self.merge_bytes_with_options(
+            bucket,
+            key,
+            column,
+            value,
+            &StructuredWriteOptions::default(),
+        )
+    }
+
+    /// Lifetime helper for [`Self::merge_with_options`]: reuse owned buffers while preserving list encoding.
+    pub fn merge_bytes_with_options(
+        &mut self,
+        bucket: u16,
+        key: Bytes,
+        column: u16,
+        value: impl Into<StructuredColumnValue>,
+        options: &StructuredWriteOptions,
+    ) -> Result<()> {
+        let encoded = self.encode(column, value.into(), options)?;
         self.inner
-            .merge_with_options(bucket, key, column, encoded, options.as_cobble());
+            .merge_bytes_with_options(bucket, key, column, encoded, options.as_cobble());
         Ok(())
     }
 
@@ -620,8 +716,13 @@ impl StructuredWriteBatch {
             options.ttl_seconds(),
             self.now_seconds,
         )?;
-        self.inner
-            .merge_with_options(bucket, key, column, encoded, options.as_cobble());
+        self.inner.merge_bytes_with_options(
+            bucket,
+            Bytes::copy_from_slice(key.as_ref()),
+            column,
+            encoded,
+            options.as_cobble(),
+        );
         Ok(())
     }
 

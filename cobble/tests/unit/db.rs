@@ -2156,6 +2156,49 @@ impl MergeOperator for BatchCountingMergeOperator {
 }
 
 #[test]
+fn test_write_batch_retains_shared_buffers_and_options() {
+    use crate::WriteBatchOperationRef::{Delete, Merge, Put};
+
+    let mut batch = WriteBatch::new();
+    let data = Bytes::from(Vec::from(&b"keybaseoperand"[..]));
+    let key = data.slice(..3);
+    let mut options = WriteOptions::with_column_family("events");
+    options.ttl_seconds = Some(60);
+    batch.delete_bytes_with_options(0, key.clone(), 0, &options);
+    batch.put_bytes_with_options(0, key.clone(), 0, data.slice(3..7), &options);
+    batch.merge_bytes_with_options(0, key, 0, data.slice(7..), &options);
+    drop(options);
+
+    let ops = batch.operations().collect::<Vec<_>>();
+    let [
+        Delete { key: deleted, .. },
+        Put {
+            key,
+            value,
+            column_family,
+            ttl_seconds,
+            ..
+        },
+        Merge {
+            key: merged,
+            value: operand,
+            ttl_seconds: merge_ttl,
+            ..
+        },
+    ] = ops.as_slice()
+    else {
+        panic!("expected delete, put, merge in insertion order");
+    };
+    for stored in [deleted, key, merged] {
+        assert!(std::ptr::eq(*stored, &data[..3]));
+    }
+    assert!(std::ptr::eq(*value, &data[3..7]));
+    assert!(std::ptr::eq(*operand, &data[7..]));
+    assert_eq!(*column_family, Some("events"));
+    assert_eq!((*ttl_seconds, *merge_ttl), (Some(60), Some(60)));
+}
+
+#[test]
 #[serial(file)]
 fn test_db_write_batch_triggers_flush() {
     let root = "/tmp/db_write_batch_flush";
@@ -2789,7 +2832,10 @@ fn test_db_custom_merge_operator_per_column() {
     assert_eq!(value[1].as_ref().unwrap().as_ref(), b"base1ab");
 
     let mut batch = WriteBatch::new();
-    batch.merge(0, b"k2", 0, b"a");
+    let key = Bytes::from(Vec::from(&b"k2"[..]));
+    batch.put_bytes(0, key.clone(), 0, Bytes::from_static(b"old"));
+    batch.delete_bytes(0, key.clone(), 0);
+    batch.merge_bytes(0, key, 0, Bytes::from_static(b"a"));
     batch.merge(0, b"k2", 0, b"b");
     db.write_batch(batch).unwrap();
 

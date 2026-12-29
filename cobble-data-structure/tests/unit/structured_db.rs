@@ -324,9 +324,12 @@ fn test_structured_write_batch_round_trip() {
     let mut db = StructuredDb::open(config, vec![0u16..=0u16]).unwrap();
     db.apply_schema(structured_schema).unwrap();
     let mut batch = db.new_write_batch();
-    batch.put(0, b"k1", 0, Bytes::from_static(b"v0")).unwrap();
+    let key = Bytes::from(Vec::from(&b"k1"[..]));
     batch
-        .merge(0, b"k1", 1, vec![Bytes::from_static(b"a")])
+        .put_bytes(0, key.clone(), 0, Bytes::from_static(b"v0"))
+        .unwrap();
+    batch
+        .merge_bytes(0, key, 1, vec![Bytes::from_static(b"a")])
         .unwrap();
     batch
         .merge(0, b"k1", 1, vec![Bytes::from_static(b"b")])
@@ -335,6 +338,10 @@ fn test_structured_write_batch_round_trip() {
         .merge(0, b"k1", 1, vec![Bytes::from_static(b"c")])
         .unwrap();
     batch.put(0, b"k2", 0, Bytes::from_static(b"v2")).unwrap();
+    batch
+        .put(0, b"k3", 0, Bytes::from_static(b"temporary"))
+        .unwrap();
+    batch.delete_bytes(0, Bytes::from_static(b"k3"), 0);
     db.write_batch(batch).unwrap();
 
     let row = db.get(0, b"k1").unwrap().expect("row exists");

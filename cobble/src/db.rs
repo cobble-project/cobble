@@ -1255,7 +1255,7 @@ impl Db {
                 )));
             }
             let (column, expired_at) = match op {
-                WriteOp::Put(_, value, ttl_secs) => (
+                WriteOp::Put(value, ttl_secs) => (
                     Column::new(ValueType::Put, value),
                     self.ttl_provider.get_expiration_timestamp(
                         if schema.value_has_ttl_in_family(column_family_id) {
@@ -1265,11 +1265,11 @@ impl Db {
                         },
                     ),
                 ),
-                WriteOp::Delete(_) => (
+                WriteOp::Delete => (
                     Column::new(ValueType::Delete, Bytes::new()),
                     self.ttl_provider.get_expiration_timestamp(None),
                 ),
-                WriteOp::Merge(_, value, ttl_secs) => (
+                WriteOp::Merge(value, ttl_secs) => (
                     Column::new(ValueType::Merge, value),
                     self.ttl_provider.get_expiration_timestamp(
                         if schema.value_has_ttl_in_family(column_family_id) {

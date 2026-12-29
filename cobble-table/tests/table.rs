@@ -1197,6 +1197,15 @@ fn table_batch_appends_rows_values_and_deletes_across_tables() {
     ];
     let mut batch = WriteBatch::new();
     left.append_put(&mut batch, &row).unwrap();
+    let ops = batch.operations().collect::<Vec<_>>();
+    let [
+        WriteBatchOperationRef::Put { key: first, .. },
+        WriteBatchOperationRef::Put { key: second, .. },
+    ] = ops.as_slice()
+    else {
+        panic!("expected one put per value column");
+    };
+    assert!(std::ptr::eq(*first, *second));
     right.append_put(&mut batch, &row).unwrap();
     left.append_delete(&mut batch, &key);
 
