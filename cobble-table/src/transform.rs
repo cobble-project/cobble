@@ -236,7 +236,8 @@ fn table_transform_operation(source: &LogicalType, target: &LogicalType) -> Resu
             LogicalTypeKind::Int16 | LogicalTypeKind::Int32 | LogicalTypeKind::Int64,
         )
         | (LogicalTypeKind::Int16, LogicalTypeKind::Int32 | LogicalTypeKind::Int64)
-        | (LogicalTypeKind::Int32, LogicalTypeKind::Int64) => TableWidening::Integer,
+        | (LogicalTypeKind::Int32, LogicalTypeKind::Int64)
+        | (LogicalTypeKind::UInt32, LogicalTypeKind::UInt64) => TableWidening::Integer,
         (LogicalTypeKind::Float32, LogicalTypeKind::Float64) => TableWidening::Float,
         (
             LogicalTypeKind::Decimal {
@@ -304,6 +305,10 @@ fn convert_table_value(
         },
         (TableWidening::Integer, Value::Int32(value)) => match &target.kind {
             LogicalTypeKind::Int64 => Ok(Value::Int64(i64::from(value))),
+            _ => Err(TableError::codec("invalid integer widening target")),
+        },
+        (TableWidening::Integer, Value::UInt32(value)) => match &target.kind {
+            LogicalTypeKind::UInt64 => Ok(Value::UInt64(u64::from(value))),
             _ => Err(TableError::codec("invalid integer widening target")),
         },
         (TableWidening::Float, Value::Float32(value)) => Ok(Value::Float64(f64::from(value))),

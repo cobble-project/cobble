@@ -36,9 +36,10 @@ JSON serializer.
 
 V1 defines Boolean, signed integers, floating-point numbers, Decimal, Date, Time, Timestamp,
 String, Binary, List, Map, Struct, and Extension. Nullability belongs to every logical type node.
-Map keys cannot be nullable.
+Map keys cannot be nullable. The Rust table API also supports unsigned 32-bit and 64-bit integers
+(schema kinds `uint32` and `uint64`); support for these types is not required of other language bindings.
 
-Primary-key fields are limited to Boolean, signed integers, Decimal, Date, Time, Timestamp,
+Primary-key fields are limited to Boolean, integers, Decimal, Date, Time, Timestamp,
 String, and Binary. Floating-point and nested values are not V1 key types.
 
 ## Binary codec
@@ -48,11 +49,13 @@ concatenated in primary-key order. Signed fixed-width integers, Decimal, Date, T
 seconds portion of Timestamp use big-endian two's-complement with their first byte XORed by
 `0x80`, so unsigned byte comparison preserves signed order. Timestamp nanos are unsigned
 big-endian. String and Binary keys escape every `00` as `00 ff` and terminate with `00 00`.
+UInt32 and UInt64 use raw big-endian bytes (four and eight bytes, respectively), with no sign flip.
 
 Values use a `00` / `01` marker only for nullable nodes. Int8/16/32/64, Decimal, Date, Time, and
-Timestamp use the same ordered big-endian fixed-width payloads as keys; Timestamp nanos are
-unsigned big-endian. Boolean remains one `00` / `01` byte, while Float32/64 remain little-endian
-IEEE payloads and do not define bytewise ordering. String and Binary payloads are their raw bytes.
+Timestamp use the same ordered big-endian fixed-width payloads as keys, as do UInt32 and UInt64.
+Timestamp nanos are unsigned big-endian. Boolean remains one `00` / `01` byte, while Float32/64
+remain little-endian IEEE payloads and do not define bytewise ordering. String and Binary
+payloads are their raw bytes.
 Decimal width is four bytes for precision 1--9, eight for 10--18, and sixteen for 19--38. Time and
 Timestamp precision is 0--9; Time is an i64 nanos-of-day and Timestamp is i64 seconds followed by
 u32 nanos. List and Map start with a u32 little-endian count; every child uses `u32 little-endian

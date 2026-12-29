@@ -139,6 +139,8 @@ reader.refresh();
 
 Use `Table.create(db, name, schema)` or `Table.open(db, name)` for typed writes and reads over
 an existing Db; `ReadOnlyTable.open(readOnlyDb, name)` opens a shard snapshot table.
+Java cannot open tables whose schema contains `UInt32` or `UInt64`, even if those fields are not selected.
+
 Write rows with `put(row)`; build keys with `keyBuilder()` for `get` and `multiGet`.
 Use `projectByNames` to select fields and `scan` to iterate rows.
 Pass `WriteOptions` to `put(row, options)` for per-write TTL or `awaitDurable(true)` when WAL is enabled.

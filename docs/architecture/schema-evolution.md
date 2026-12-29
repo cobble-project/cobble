@@ -163,7 +163,7 @@ catalog.evolve_schema(&identifier, vec![SchemaChange::AlterFieldType {
 }])?;
 ```
 
-Supported changes are signed integer widening, `Float32` to `Float64`, Decimal precision
+Supported changes are signed integer widening, `UInt32` to `UInt64`, `Float32` to `Float64`, Decimal precision
 increases with unchanged scale, Time/Timestamp precision increases with unchanged timestamp
 kind, and relaxing top-level nullability. Keys cannot change. Narrowing, parsing strings,
 cross-family numeric casts, timezone changes, and recursive nested-type changes are rejected.

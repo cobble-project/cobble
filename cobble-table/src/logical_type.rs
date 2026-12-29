@@ -100,6 +100,10 @@ pub enum LogicalTypeKind {
     Extension {
         extension: ExtensionType,
     },
+    #[serde(rename = "uint32")]
+    UInt32,
+    #[serde(rename = "uint64")]
+    UInt64,
 }
 
 impl LogicalType {
@@ -128,6 +132,14 @@ impl LogicalType {
 
     pub fn int64() -> Self {
         Self::new(LogicalTypeKind::Int64)
+    }
+
+    pub fn uint32() -> Self {
+        Self::new(LogicalTypeKind::UInt32)
+    }
+
+    pub fn uint64() -> Self {
+        Self::new(LogicalTypeKind::UInt64)
     }
 
     pub fn float32() -> Self {
@@ -264,7 +276,8 @@ impl LogicalType {
         Ok(())
     }
 
-    pub(crate) fn is_key_compatible(&self) -> bool {
+    /// Returns whether this type can be used for a primary-key field.
+    pub fn is_key_compatible(&self) -> bool {
         !self.nullable
             && matches!(
                 self.kind,
@@ -273,6 +286,8 @@ impl LogicalType {
                     | LogicalTypeKind::Int16
                     | LogicalTypeKind::Int32
                     | LogicalTypeKind::Int64
+                    | LogicalTypeKind::UInt32
+                    | LogicalTypeKind::UInt64
                     | LogicalTypeKind::Decimal { .. }
                     | LogicalTypeKind::Date
                     | LogicalTypeKind::Time { .. }

@@ -6,15 +6,30 @@ use serde_json::Value as JsonValue;
 
 #[test]
 fn codec_contract_vectors_round_trip_and_reject_invalid_input() {
-    let key_types = key_types();
-    let key_values = key_values();
-    let key = KeyCodec::encode_row(&key_types, &key_values).unwrap();
     let fixture: JsonValue = serde_json::from_str(include_str!(
         "../../spec/table/fixtures/cobble_table_v1_codec.json"
     ))
     .unwrap();
-    assert_eq!(hex(&key), fixture["key_hex"].as_str().unwrap());
-    assert_eq!(KeyCodec::decode_row(&key_types, &key).unwrap(), key_values);
+    let check_key = |types: &[LogicalType], values: &[Value], expected: &str| {
+        let key = KeyCodec::encode_row(types, values).unwrap();
+        assert_eq!(hex(&key), expected);
+        assert_eq!(KeyCodec::decode_row(types, &key).unwrap(), values);
+        assert!(KeyCodec::decode_row(types, &key[..key.len() - 1]).is_err());
+        key
+    };
+    let key = check_key(
+        &key_types(),
+        &key_values(),
+        fixture["key_hex"].as_str().unwrap(),
+    );
+    check_key(
+        &[LogicalType::uint32(), LogicalType::uint64()],
+        &[
+            Value::UInt32(0x0123_4567),
+            Value::UInt64(0x89ab_cdef_0123_4567),
+        ],
+        "0123456789abcdef01234567",
+    );
     assert!(KeyCodec::encode_row(&[LogicalType::int32()], &[Value::Null]).is_err());
     assert!(
         KeyCodec::encode_row(&[LogicalType::int32()], &[Value::Int32(-1)]).unwrap()
@@ -35,6 +50,16 @@ fn codec_contract_vectors_round_trip_and_reject_invalid_input() {
         (LogicalType::int16(), Value::Int16(-2), Value::Int16(2)),
         (LogicalType::int32(), Value::Int32(-3), Value::Int32(3)),
         (LogicalType::int64(), Value::Int64(-4), Value::Int64(4)),
+        (
+            LogicalType::uint32(),
+            Value::UInt32(i32::MAX as u32),
+            Value::UInt32(u32::MAX),
+        ),
+        (
+            LogicalType::uint64(),
+            Value::UInt64(i64::MAX as u64),
+            Value::UInt64(u64::MAX),
+        ),
         (
             LogicalType::decimal(20, 2),
             Value::Decimal {
@@ -71,17 +96,20 @@ fn codec_contract_vectors_round_trip_and_reject_invalid_input() {
         ),
     ];
     for (logical_type, lower, upper) in ordered_values {
-        let lower_value = ValueCodec::encode(&logical_type, &lower).unwrap();
-        let upper_value = ValueCodec::encode(&logical_type, &upper).unwrap();
-        assert!(lower_value < upper_value);
-        assert_eq!(
-            lower_value,
-            KeyCodec::encode_scalar(&logical_type, &lower).unwrap()
-        );
-        assert_eq!(
-            upper_value,
-            KeyCodec::encode_scalar(&logical_type, &upper).unwrap()
-        );
+        let [lower, upper] = [lower, upper].map(|value| {
+            let bytes = ValueCodec::encode(&logical_type, &value).unwrap();
+            assert_eq!(
+                KeyCodec::encode_scalar(&logical_type, &value).unwrap(),
+                bytes
+            );
+            assert_eq!(
+                ValueCodec::encoded_size(&logical_type, &value).unwrap(),
+                bytes.len()
+            );
+            assert_eq!(ValueCodec::decode(&logical_type, &bytes).unwrap(), value);
+            bytes
+        });
+        assert!(lower < upper);
     }
     let owned = Bytes::from(encoded.clone());
     let decoded = ValueCodec::decode_bytes(&value_type, owned.clone()).unwrap();
@@ -186,22 +214,46 @@ fn value_serde_json_transport_contract() {
         );
     }
 
-    for unscaled in [
+    let decimal_cases = [
         i128::MIN,
         -9_007_199_254_740_993,
         9_007_199_254_740_993,
         i128::MAX,
-    ] {
-        let original = Value::Decimal {
-            precision: 38,
-            scale: 0,
-            unscaled,
-        };
+    ]
+    .into_iter()
+    .map(|unscaled| {
+        (
+            Value::Decimal {
+                precision: 38,
+                scale: 0,
+                unscaled,
+            },
+            serde_json::json!({"Decimal": {"precision": 38, "scale": 0, "unscaled": unscaled.to_string()}}),
+        )
+    });
+    for (original, expected) in decimal_cases.chain([
+        (
+            Value::UInt32(u32::MAX),
+            serde_json::json!({"UInt32": u32::MAX}),
+        ),
+        (
+            Value::UInt64(u64::MAX),
+            serde_json::json!({"UInt64": u64::MAX}),
+        ),
+    ]) {
         let encoded = serde_json::to_string(&original).unwrap();
         let decoded: Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, original);
         let json: JsonValue = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(json["Decimal"]["unscaled"], unscaled.to_string());
+        assert_eq!(json, expected);
+    }
+    for (ty, kind) in [
+        (LogicalType::uint32(), "uint32"),
+        (LogicalType::uint64(), "uint64"),
+    ] {
+        let json = serde_json::json!({"kind": kind, "nullable": false});
+        assert_eq!(serde_json::to_value(&ty).unwrap(), json);
+        assert_eq!(serde_json::from_value::<LogicalType>(json).unwrap(), ty);
     }
 }
 

@@ -66,7 +66,7 @@ function inputHint(type) {
   if (type.kind === 'date') return 'Days since epoch'
   if (type.kind === 'time') return 'Nanoseconds since midnight'
   if (type.kind === 'decimal') return 'Exact decimal, e.g. 1250.50'
-  if (type.kind === 'int64') return 'Exact integer'
+  if (type.kind === 'int64' || type.kind === 'uint64') return 'Exact integer'
   return type.kind === 'string' ? 'Text' : 'Value'
 }
 

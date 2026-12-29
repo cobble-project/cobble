@@ -38,6 +38,8 @@ pub enum Value {
         type_id: String,
         value: Box<Value>,
     },
+    UInt32(u32),
+    UInt64(u64),
 }
 
 impl From<Vec<u8>> for Value {
@@ -338,6 +340,12 @@ fn encode_key(logical_type: &LogicalType, value: &Value, out: &mut Vec<u8>) -> R
         (LogicalTypeKind::Int16, Value::Int16(value)) => ordered_i128(*value as i128, 2, out),
         (LogicalTypeKind::Int32, Value::Int32(value)) => ordered_i128(*value as i128, 4, out),
         (LogicalTypeKind::Int64, Value::Int64(value)) => ordered_i128(*value as i128, 8, out),
+        (LogicalTypeKind::UInt32, Value::UInt32(value)) => {
+            out.extend_from_slice(&value.to_be_bytes())
+        }
+        (LogicalTypeKind::UInt64, Value::UInt64(value)) => {
+            out.extend_from_slice(&value.to_be_bytes())
+        }
         (
             LogicalTypeKind::Decimal { precision, scale },
             Value::Decimal {
@@ -400,6 +408,12 @@ fn decode_key(logical_type: &LogicalType, encoded: &[u8]) -> Result<(Value, usiz
         LogicalTypeKind::Int16 => Ok((Value::Int16(read_ordered(encoded, 2)? as i16), 2)),
         LogicalTypeKind::Int32 => Ok((Value::Int32(read_ordered(encoded, 4)? as i32), 4)),
         LogicalTypeKind::Int64 => Ok((Value::Int64(read_ordered(encoded, 8)? as i64), 8)),
+        LogicalTypeKind::UInt32 => {
+            Ok((Value::UInt32(u32::from_be_bytes(read_prefix(encoded)?)), 4))
+        }
+        LogicalTypeKind::UInt64 => {
+            Ok((Value::UInt64(u64::from_be_bytes(read_prefix(encoded)?)), 8))
+        }
         LogicalTypeKind::Decimal { precision, scale } => {
             let width = decimal_width(*precision);
             let unscaled = read_ordered(encoded, width)?;
@@ -480,6 +494,12 @@ fn encode_non_null(logical_type: &LogicalType, value: &Value, out: &mut Vec<u8>)
         (LogicalTypeKind::Int16, Value::Int16(value)) => ordered_i128(*value as i128, 2, out),
         (LogicalTypeKind::Int32, Value::Int32(value)) => ordered_i128(*value as i128, 4, out),
         (LogicalTypeKind::Int64, Value::Int64(value)) => ordered_i128(*value as i128, 8, out),
+        (LogicalTypeKind::UInt32, Value::UInt32(value)) => {
+            out.extend_from_slice(&value.to_be_bytes())
+        }
+        (LogicalTypeKind::UInt64, Value::UInt64(value)) => {
+            out.extend_from_slice(&value.to_be_bytes())
+        }
         (LogicalTypeKind::Float32, Value::Float32(value)) => {
             out.extend_from_slice(&value.to_le_bytes())
         }
@@ -600,6 +620,8 @@ fn decode_non_null(logical_type: &LogicalType, input: Input<'_>) -> Result<Value
         LogicalTypeKind::Int16 => Ok(Value::Int16(read_ordered_exact(bytes, 2)? as i16)),
         LogicalTypeKind::Int32 => Ok(Value::Int32(read_ordered_exact(bytes, 4)? as i32)),
         LogicalTypeKind::Int64 => Ok(Value::Int64(read_ordered_exact(bytes, 8)? as i64)),
+        LogicalTypeKind::UInt32 => Ok(Value::UInt32(u32::from_be_bytes(read_exact(bytes)?))),
+        LogicalTypeKind::UInt64 => Ok(Value::UInt64(u64::from_be_bytes(read_exact(bytes)?))),
         LogicalTypeKind::Float32 => Ok(Value::Float32(f32::from_le_bytes(read_exact(bytes)?))),
         LogicalTypeKind::Float64 => Ok(Value::Float64(f64::from_le_bytes(read_exact(bytes)?))),
         LogicalTypeKind::Decimal { precision, scale } => {
@@ -706,9 +728,11 @@ fn value_size(logical_type: &LogicalType, value: &Value) -> Result<usize> {
         }
         (LogicalTypeKind::Int16, Value::Int16(_)) => 2,
         (LogicalTypeKind::Int32, Value::Int32(_))
+        | (LogicalTypeKind::UInt32, Value::UInt32(_))
         | (LogicalTypeKind::Float32, Value::Float32(_))
         | (LogicalTypeKind::Date, Value::Date(_)) => 4,
         (LogicalTypeKind::Int64, Value::Int64(_))
+        | (LogicalTypeKind::UInt64, Value::UInt64(_))
         | (LogicalTypeKind::Float64, Value::Float64(_)) => 8,
         (LogicalTypeKind::Time { precision }, Value::Time(value)) => {
             validate_time(*value, *precision)?;
@@ -1027,6 +1051,12 @@ pub(crate) fn ensure_consumed(length: usize, consumed: usize) -> Result<()> {
 fn read_exact<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
     require_exact_len(bytes, N)?;
     Ok(bytes.try_into().unwrap())
+}
+fn read_prefix<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
+    bytes
+        .first_chunk::<N>()
+        .copied()
+        .ok_or_else(|| TableError::codec("value is truncated"))
 }
 fn type_mismatch(logical_type: &LogicalType, _: &Value) -> TableError {
     TableError::codec(format!("value does not match {:?}", logical_type.kind))

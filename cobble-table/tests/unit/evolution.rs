@@ -281,6 +281,14 @@ fn builtin_type_changes_are_lossless_and_validate_persisted_specs() {
     );
     assert_eq!(
         convert(
+            LogicalType::uint32(),
+            LogicalType::uint64().nullable(),
+            Value::UInt32(u32::MAX),
+        ),
+        Value::UInt64(u64::from(u32::MAX))
+    );
+    assert_eq!(
+        convert(
             LogicalType::int64(),
             LogicalType::int64().nullable(),
             Value::Int64(7),
@@ -409,6 +417,7 @@ fn builtin_type_changes_are_lossless_and_validate_persisted_specs() {
 
     for (source, target) in [
         (LogicalType::int64(), LogicalType::int32()),
+        (LogicalType::uint64(), LogicalType::uint32()),
         (LogicalType::int64().nullable(), LogicalType::int64()),
         (LogicalType::int32(), LogicalType::float64()),
         (LogicalType::string(), LogicalType::binary()),

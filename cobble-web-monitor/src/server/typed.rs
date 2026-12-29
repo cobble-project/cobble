@@ -501,6 +501,8 @@ fn parse_value(value: &JsonValue, ty: &LogicalType, name: &str) -> Result<Value>
         LogicalTypeKind::Int16 => Ok(Value::Int16(parse_number(value, name)?)),
         LogicalTypeKind::Int32 => Ok(Value::Int32(parse_number(value, name)?)),
         LogicalTypeKind::Int64 => Ok(Value::Int64(parse_number(value, name)?)),
+        LogicalTypeKind::UInt32 => Ok(Value::UInt32(parse_number(value, name)?)),
+        LogicalTypeKind::UInt64 => Ok(Value::UInt64(parse_number(value, name)?)),
         LogicalTypeKind::Float32 => Ok(Value::Float32(parse_number(value, name)?)),
         LogicalTypeKind::Float64 => Ok(Value::Float64(parse_number(value, name)?)),
         LogicalTypeKind::Decimal { precision, scale } => {
@@ -599,6 +601,8 @@ fn render_value(value: &Value, ty: &LogicalType) -> JsonValue {
         Value::Int16(value) => json!(value),
         Value::Int32(value) => json!(value),
         Value::Int64(value) => json!(value.to_string()),
+        Value::UInt32(value) => json!(value),
+        Value::UInt64(value) => json!(value.to_string()),
         Value::Float32(value) => render_float(f64::from(*value)),
         Value::Float64(value) => render_float(*value),
         Value::Decimal {
@@ -692,9 +696,29 @@ mod tests {
 
     #[test]
     fn typed_json_keeps_precision_and_special_values() {
+        for (ty, value, json) in [
+            (
+                LogicalType::int64(),
+                Value::Int64(9_007_199_254_740_993),
+                json!("9007199254740993"),
+            ),
+            (
+                LogicalType::uint32(),
+                Value::UInt32(u32::MAX),
+                json!(u32::MAX),
+            ),
+            (
+                LogicalType::uint64(),
+                Value::UInt64(u64::MAX),
+                json!("18446744073709551615"),
+            ),
+        ] {
+            assert_eq!(render_value(&value, &ty), json);
+            assert_eq!(parse_value(&json, &ty, "integer").unwrap(), value);
+        }
         assert_eq!(
-            render_value(&Value::Int64(9_007_199_254_740_993), &LogicalType::int64()),
-            json!("9007199254740993")
+            parse_value(&json!(u64::MAX), &LogicalType::uint64(), "integer").unwrap(),
+            Value::UInt64(u64::MAX)
         );
         assert_eq!(
             render_value(
@@ -730,6 +754,13 @@ mod tests {
             ),
             json!(["9007199254740993"])
         );
-        assert!(parse_value(&json!("--1.00"), &LogicalType::decimal(18, 2), "price").is_err());
+        for (ty, input) in [
+            (LogicalType::uint32(), json!(u64::from(u32::MAX) + 1)),
+            (LogicalType::uint64(), json!("18446744073709551616")),
+            (LogicalType::uint64(), json!(-1)),
+            (LogicalType::decimal(18, 2), json!("--1.00")),
+        ] {
+            assert!(parse_value(&input, &ty, "value").is_err());
+        }
     }
 }

@@ -21,8 +21,8 @@ fn table_runtime_create_open_and_typed_rows() {
     let schema = TableSchema::new(
         vec![
             DataField::new(1, "tenant", LogicalType::string()).unwrap(),
-            DataField::new(2, "id", LogicalType::int64()).unwrap(),
-            DataField::new(3, "name", LogicalType::string().nullable()).unwrap(),
+            DataField::new(2, "id", LogicalType::uint64()).unwrap(),
+            DataField::new(3, "count", LogicalType::uint32().nullable()).unwrap(),
             DataField::new(4, "tags", LogicalType::list(LogicalType::string())).unwrap(),
             DataField::new(
                 5,
@@ -37,7 +37,7 @@ fn table_runtime_create_open_and_typed_rows() {
     .unwrap();
     let row1 = vec![
         Value::String("tenant-a".to_string()),
-        Value::Int64(1),
+        Value::UInt64(i64::MAX as u64),
         Value::Null,
         Value::List(vec![Value::String("blue".to_string())]),
         Value::Map(vec![(
@@ -46,15 +46,13 @@ fn table_runtime_create_open_and_typed_rows() {
         )]),
     ];
     let row2 = vec![
-        Value::String("tenant-a".to_string()),
-        Value::Int64(2),
-        Value::String("second".to_string()),
+        row1[0].clone(),
+        Value::UInt64(1 << 63),
+        Value::UInt32(u32::MAX),
         Value::List(vec![Value::String("green".to_string())]),
         Value::Map(vec![]),
     ];
-    let key1 = vec![row1[0].clone(), row1[1].clone()];
-    let key2 = vec![row2[0].clone(), row2[1].clone()];
-    let missing = vec![Value::String("tenant-a".to_string()), Value::Int64(9)];
+    let missing_key = [row1[0].clone(), Value::UInt64(u64::MAX)];
 
     let db = Arc::new(
         DbBuilder::new(config.clone())
@@ -80,11 +78,11 @@ fn table_runtime_create_open_and_typed_rows() {
             &schema
         );
         let mut incomplete = table.key_builder();
-        incomplete.push(key1[0].clone());
+        incomplete.push(row1[0].clone());
         assert!(incomplete.build().is_err());
-        let key1 = build_key(&table, &key1);
-        let key2 = build_key(&table, &key2);
-        let missing = build_key(&table, &missing);
+        let key1 = build_key(&table, &row1[..2]);
+        let key2 = build_key(&table, &row2[..2]);
+        let missing = build_key(&table, &missing_key);
         let encoded = table.encode_key(key1.values()).unwrap();
         assert_eq!(encoded.encoded(), key1.encoded());
         assert_eq!(encoded.values(), key1.values());
@@ -94,14 +92,14 @@ fn table_runtime_create_open_and_typed_rows() {
         assert!(table.encode_key(&row1[..3]).is_err());
         assert!(
             table
-                .encode_key(&[Value::Int64(1), Value::Int64(2)])
+                .encode_key(&[Value::Int32(1), row2[1].clone()])
                 .is_err()
         );
-        assert!(table.encode_key(&[Value::Null, Value::Int64(2)]).is_err());
-        table.put(&row1).unwrap();
+        assert!(table.encode_key(&[Value::Null, row2[1].clone()]).is_err());
         table
             .put_values(&key2, &row2[2..], &WriteOptions::default())
             .unwrap();
+        table.put(&row1).unwrap();
         assert!(
             table
                 .put_values(&key2, &row2[2..3], &WriteOptions::default())
@@ -216,7 +214,7 @@ fn table_runtime_create_open_and_typed_rows() {
         );
 
         let projection = table
-            .project_by_names(&["attributes", "tenant", "name"])
+            .project_by_names(&["attributes", "tenant", "count"])
             .unwrap();
         let projected1 = vec![row1[4].clone(), row1[0].clone(), row1[2].clone()];
         let projected2 = vec![row2[4].clone(), row2[0].clone(), row2[2].clone()];
@@ -365,10 +363,7 @@ fn table_runtime_create_open_and_typed_rows() {
     {
         let table = ReadOnlyTable::open(Arc::clone(&read_only), "events").unwrap();
         assert_eq!(table.schema(), &schema);
-        let key2 = build_read_only_key(
-            &table,
-            &[Value::String("tenant-a".to_string()), Value::Int64(2)],
-        );
+        let key2 = build_read_only_key(&table, &row2[..2]);
         let decoded = table.key_from_encoded(key2.encoded()).unwrap();
         assert_eq!(decoded.values(), key2.values());
         assert_eq!(decoded.bucket(), key2.bucket());
@@ -382,13 +377,10 @@ fn table_runtime_create_open_and_typed_rows() {
         assert!(table.encode_key(&row2[..3]).is_err());
         assert!(
             table
-                .encode_key(&[Value::String("tenant-a".into()), Value::String("2".into())])
+                .encode_key(&[row2[0].clone(), Value::Int64(2)])
                 .is_err()
         );
-        let missing = build_read_only_key(
-            &table,
-            &[Value::String("tenant-a".to_string()), Value::Int64(9)],
-        );
+        let missing = build_read_only_key(&table, &missing_key);
         assert_eq!(table.get(&key2).unwrap(), Some(row2.clone()));
         assert_eq!(table.get(&missing).unwrap(), None);
         let deleted = build_read_only_key(&table, &row1[..2]);
@@ -452,7 +444,7 @@ fn table_runtime_create_open_and_typed_rows() {
         );
         assert_eq!(
             table
-                .project_by_names(&["name"])
+                .project_by_names(&["count"])
                 .unwrap()
                 .scan_bounds(key2.bucket(), Some(&key2), Some(&missing))
                 .unwrap()
@@ -524,10 +516,7 @@ fn table_runtime_create_open_and_typed_rows() {
     );
     {
         let table = Table::open(Arc::clone(&reopened), "events").unwrap();
-        let key2 = build_key(
-            &table,
-            &[Value::String("tenant-a".to_string()), Value::Int64(2)],
-        );
+        let key2 = build_key(&table, &row2[..2]);
         assert_eq!(table.get(&key2).unwrap(), Some(row2));
         let keys = Table::open(Arc::clone(&reopened), "keys").unwrap();
         let key = build_key(&keys, &[Value::Int64(42)]);
