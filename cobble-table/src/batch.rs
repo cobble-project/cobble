@@ -27,7 +27,7 @@ impl Table {
         row: &[Value],
         options: &WriteOptions,
     ) -> Result<()> {
-        let (bucket, key, columns) = encode_table_row(&self.compiled, row)?;
+        let (bucket, key, columns) = encode_table_row(&self.typed.compiled, row)?;
         Self::append_columns(
             batch,
             bucket,
@@ -63,7 +63,7 @@ impl Table {
     /// The batch must be submitted to this table's `Db`.
     pub fn append_delete(&self, batch: &mut WriteBatch, key: &TableKey) {
         let encoded = Bytes::copy_from_slice(key.encoded());
-        for column in 0..self.compiled.physical_columns {
+        for column in 0..self.typed.compiled.physical_columns {
             batch.delete_bytes_with_options(
                 key.bucket(),
                 encoded.clone(),

@@ -68,11 +68,7 @@ pub struct TableKeyBuilder {
 
 enum ProjectedFieldSource {
     Key(usize),
-    Value {
-        /// Position in the compact column list returned by the projection read options.
-        projected_column: usize,
-        decoder: ValueProjection,
-    },
+    Value(ValueProjection),
 }
 
 pub(crate) struct ProjectionPlan {
@@ -120,6 +116,20 @@ impl ReadBackend {
         }
     }
 
+    // The backend preserves request order, including duplicate keys and misses.
+    fn multi_get_rows(
+        &self,
+        keys: &[TableKey],
+        options: &ReadOptions,
+        decode: impl Fn(&TableKey, Vec<Option<Bytes>>) -> Result<Vec<Value>>,
+    ) -> Result<Vec<Option<Vec<Value>>>> {
+        self.multi_get_with_options(&key_requests(keys), options)?
+            .into_iter()
+            .zip(keys)
+            .map(|(columns, key)| columns.map(|columns| decode(key, columns)).transpose())
+            .collect()
+    }
+
     pub(crate) fn scan_with_options_bounds(
         &self,
         bucket: u16,
@@ -160,11 +170,7 @@ impl TableKeyBuilder {
 /// Typed access to one table-backed Cobble column family.
 pub struct Table {
     db: Arc<Db>,
-    read_backend: ReadBackend,
-    name: String,
-    compiled: Arc<CompiledTable>,
-    read_options: ReadOptions,
-    scan_options: ScanOptions,
+    typed: TypedRead,
     write_options: WriteOptions,
 }
 
@@ -199,7 +205,7 @@ impl Table {
 
     /// Return the persisted semantic schema of this table.
     pub fn schema(&self) -> &TableSchema {
-        &self.compiled.schema
+        self.typed.schema()
     }
 
     /// Return metrics for this table's backing database shard.
@@ -223,36 +229,23 @@ impl Table {
 
     /// Start building one primary key in schema order.
     pub fn key_builder(&self) -> TableKeyBuilder {
-        TableKeyBuilder {
-            compiled: Arc::clone(&self.compiled),
-            values: Vec::with_capacity(self.compiled.key_positions.len()),
-        }
+        self.typed.key_builder()
     }
 
     /// Validate and encode a complete primary key in schema primary-key order.
     /// The returned key includes its bucket and can be reused for reads, writes or scan bounds.
     pub fn encode_key(&self, values: &[Value]) -> Result<TableKey> {
-        encode_table_key(&self.compiled, values.to_vec())
+        self.typed.encode_key(values)
     }
 
     /// Compile a reusable read projection from top-level field names.
     pub fn project_by_names<S: AsRef<str>>(&self, field_names: &[S]) -> Result<TableProjection> {
-        build_projection(
-            self.read_backend.clone(),
-            &self.name,
-            Arc::clone(&self.compiled),
-            field_names,
-        )
+        self.typed.project_by_names(field_names)
     }
 
     /// Compile a reusable read projection, selecting nested struct fields by stable ids.
     pub fn project(&self, read_schema: &TableReadSchema) -> Result<TableProjection> {
-        build_schema_projection(
-            self.read_backend.clone(),
-            &self.name,
-            Arc::clone(&self.compiled),
-            read_schema,
-        )
+        self.typed.project(read_schema)
     }
 
     /// Write one full row in schema field order.
@@ -317,12 +310,12 @@ impl Table {
     }
 
     fn list_column(&self, name: &str) -> Result<(u16, &LogicalType)> {
-        let (column, position) = self.compiled.list_columns.get(name).ok_or_else(|| {
+        let (column, position) = self.typed.compiled.list_columns.get(name).ok_or_else(|| {
             TableError::InvalidSchema(format!("field '{name}' is not a top-level List value"))
         })?;
         Ok((
             *column,
-            &self.compiled.schema.fields[*position].logical_type,
+            &self.typed.compiled.schema.fields[*position].logical_type,
         ))
     }
 
@@ -344,10 +337,11 @@ impl Table {
     }
 
     fn encode_values(&self, values: &[Value]) -> Result<Vec<Vec<u8>>> {
-        if values.len() != self.compiled.value_types.len() {
+        if values.len() != self.typed.compiled.value_types.len() {
             return Err(TableError::codec("value field count does not match schema"));
         }
         let mut columns = self
+            .typed
             .compiled
             .value_types
             .iter()
@@ -363,17 +357,17 @@ impl Table {
 
     /// Read all non-key fields in schema order, without assembling the key fields.
     pub fn get_values(&self, key: &TableKey) -> Result<Option<Vec<Value>>> {
-        get_table_values(&self.read_backend, &self.compiled, &self.read_options, key)
+        self.typed.get_values(key)
     }
 
     /// Read non-key fields, preserving input order, duplicate keys and misses.
     pub fn multi_get_values(&self, keys: &[TableKey]) -> Result<Vec<Option<Vec<Value>>>> {
-        multi_get_table_values(&self.read_backend, &self.compiled, &self.read_options, keys)
+        self.typed.multi_get_values(keys)
     }
 
     /// Decode a complete storage key using this table's schema.
     pub fn key_from_encoded(&self, encoded: &[u8]) -> Result<TableKey> {
-        decode_table_key(&self.compiled, encoded)
+        self.typed.key_from_encoded(encoded)
     }
 
     /// Delete one complete row.
@@ -391,17 +385,13 @@ impl Table {
         if keys.is_empty() {
             return Ok(());
         }
-        let requests = keys
-            .iter()
-            .map(|key| (key.inner.bucket, key.inner.encoded.as_slice()))
-            .collect::<Vec<_>>();
         self.db
-            .delete_rows_with_options(&requests, &self.write_options)?;
+            .delete_rows_with_options(&key_requests(keys), &self.write_options)?;
         Ok(())
     }
 
     fn put_bound(&self, row: &[Value], options: &WriteOptions) -> Result<()> {
-        let (bucket, key, values) = encode_table_row(&self.compiled, row)?;
+        let (bucket, key, values) = encode_table_row(&self.typed.compiled, row)?;
         self.db
             .put_columns_with_options(bucket, key, &values, options)?;
         Ok(())
@@ -416,48 +406,23 @@ impl Table {
 
     /// Read one row by primary key.
     pub fn get(&self, key: &TableKey) -> Result<Option<Vec<Value>>> {
-        self.db
-            .get_with_options(key.inner.bucket, &key.inner.encoded, &self.read_options)?
-            .map(|columns| {
-                assemble_row_from_key_values(&self.compiled, &key.inner.values, &columns)
-            })
-            .transpose()
+        self.typed.get(key)
     }
 
     /// Read many primary keys with one core multi-get, preserving order and duplicates.
     pub fn multi_get(&self, keys: &[TableKey]) -> Result<Vec<Option<Vec<Value>>>> {
-        let mut requests = Vec::with_capacity(keys.len());
-        for key in keys {
-            requests.push((key.inner.bucket, key.inner.encoded.as_slice()));
-        }
-        self.db
-            .multi_get_with_options(&requests, &self.read_options)?
-            .into_iter()
-            .zip(keys)
-            .map(|(columns, key)| {
-                columns
-                    .map(|columns| {
-                        assemble_row_from_key_values(&self.compiled, &key.inner.values, &columns)
-                    })
-                    .transpose()
-            })
-            .collect()
+        self.typed.multi_get(keys)
     }
 
     /// Scan all rows in one bucket.
     pub fn scan(&self, bucket: u16) -> Result<TableScan> {
-        self.scan_bounds(bucket, None, None)
+        self.typed.scan(bucket)
     }
 
     /// Scan complete leading primary-key fields, including the entire bucket key.
     /// Returns full rows from the single bucket selected by that prefix.
     pub fn scan_key_prefix(&self, values: &[Value]) -> Result<TableScan> {
-        scan_table_key_prefix(
-            &self.read_backend,
-            &self.compiled,
-            &self.scan_options,
-            values,
-        )
+        self.typed.scan_key_prefix(values)
     }
 
     /// Scan one bucket from an inclusive primary-key bound to an exclusive bound.
@@ -467,13 +432,8 @@ impl Table {
         start_key_inclusive: Option<&TableKey>,
         end_key_exclusive: Option<&TableKey>,
     ) -> Result<TableScan> {
-        validate_bound(bucket, start_key_inclusive)?;
-        validate_bound(bucket, end_key_exclusive)?;
-        self.scan_encoded_bounds(
-            bucket,
-            start_key_inclusive.map(TableKey::encoded),
-            end_key_exclusive.map(TableKey::encoded),
-        )
+        self.typed
+            .scan_bounds(bucket, start_key_inclusive, end_key_exclusive)
     }
 
     /// Scan one bucket using inclusive/exclusive storage-key bounds.
@@ -485,14 +445,7 @@ impl Table {
         start: Option<&[u8]>,
         end: Option<&[u8]>,
     ) -> Result<TableScan> {
-        scan_table_encoded_bounds(
-            &self.read_backend,
-            &self.compiled,
-            &self.scan_options,
-            bucket,
-            start,
-            end,
-        )
+        self.typed.scan_encoded_bounds(bucket, start, end)
     }
 
     /// Start an asynchronous shard snapshot, returning its id immediately.
@@ -523,14 +476,13 @@ impl Table {
     /// This does not consult a catalog or track a moving catalog version. Existing projections
     /// remain bound to the layout they were compiled with and must be rebuilt after a change.
     pub fn refresh_schema(&mut self) -> Result<bool> {
-        let metadata = load_table_metadata(&self.db.current_schema(), &self.name)?;
-        if self.compiled.column_family_options.metadata.as_ref() == Some(&metadata.to_value()?) {
+        let metadata = load_table_metadata(&self.db.current_schema(), &self.typed.name)?;
+        if self.typed.compiled.column_family_options.metadata.as_ref()
+            == Some(&metadata.to_value()?)
+        {
             return Ok(false);
         }
-        crate::append::prepare_list_columns(&self.db, &self.name, &metadata.schema)?;
-        self.compiled = compile_table(metadata, self.db.total_buckets())?;
-        (self.read_options, self.scan_options, self.write_options) =
-            build_bound_options(&self.name, &self.compiled);
+        *self = Self::from_metadata(Arc::clone(&self.db), self.typed.name.clone(), metadata)?;
         Ok(true)
     }
 
@@ -539,7 +491,7 @@ impl Table {
     }
 
     pub(crate) fn name(&self) -> &str {
-        &self.name
+        &self.typed.name
     }
 
     pub(crate) fn from_metadata(
@@ -551,30 +503,29 @@ impl Table {
         crate::append::prepare_list_columns(&db, &name, &compiled.schema)?;
         let (read_options, scan_options, write_options) = build_bound_options(&name, &compiled);
         Ok(Self {
-            read_backend: ReadBackend::Writable(Arc::clone(&db)),
+            typed: TypedRead {
+                read_backend: ReadBackend::Writable(Arc::clone(&db)),
+                name,
+                compiled,
+                read_options,
+                scan_options,
+            },
             db,
-            name,
-            compiled,
-            read_options,
-            scan_options,
             write_options,
         })
     }
 
     #[cfg(feature = "ffi")]
     pub(crate) fn ffi_schema_binding(&self) -> crate::ffi::TableSchemaBinding {
-        crate::ffi::TableSchemaBinding {
-            options: self.compiled.column_family_options.clone(),
-            physical_columns: self.compiled.physical_columns,
-        }
+        self.typed.ffi_schema_binding()
     }
 
     #[cfg(feature = "ffi")]
     pub(crate) fn ffi_raw_access(&self) -> crate::ffi::RawTableAccess {
         crate::ffi::RawTableAccess::new(
-            self.read_backend.clone(),
-            self.read_options.clone(),
-            self.scan_options.clone(),
+            self.typed.read_backend.clone(),
+            self.typed.read_options.clone(),
+            self.typed.scan_options.clone(),
         )
     }
 
@@ -668,10 +619,7 @@ impl ReadOnlyTable {
 
     #[cfg(feature = "ffi")]
     pub(crate) fn ffi_schema_binding(&self) -> crate::ffi::TableSchemaBinding {
-        crate::ffi::TableSchemaBinding {
-            options: self.typed.compiled.column_family_options.clone(),
-            physical_columns: self.typed.compiled.physical_columns,
-        }
+        self.typed.ffi_schema_binding()
     }
 
     #[cfg(feature = "ffi")]
@@ -782,11 +730,17 @@ impl ReadOnlyTable {
 
 impl TypedRead {
     fn get_values(&self, key: &TableKey) -> Result<Option<Vec<Value>>> {
-        get_table_values(&self.read_backend, &self.compiled, &self.read_options, key)
+        self.read_backend
+            .get_with_options(key.bucket(), key.encoded(), &self.read_options)?
+            .map(|columns| decode_values(&self.compiled, columns))
+            .transpose()
     }
 
     fn multi_get_values(&self, keys: &[TableKey]) -> Result<Vec<Option<Vec<Value>>>> {
-        multi_get_table_values(&self.read_backend, &self.compiled, &self.read_options, keys)
+        self.read_backend
+            .multi_get_rows(keys, &self.read_options, |_, columns| {
+                decode_values(&self.compiled, columns)
+            })
     }
 
     fn scan_key_prefix(&self, values: &[Value]) -> Result<TableScan> {
@@ -905,31 +859,17 @@ impl TypedRead {
     /// Read one row by primary key.
     pub fn get(&self, key: &TableKey) -> Result<Option<Vec<Value>>> {
         self.read_backend
-            .get_with_options(key.inner.bucket, &key.inner.encoded, &self.read_options)?
-            .map(|columns| {
-                assemble_row_from_key_values(&self.compiled, &key.inner.values, &columns)
-            })
+            .get_with_options(key.bucket(), key.encoded(), &self.read_options)?
+            .map(|columns| assemble_row_from_key_values(&self.compiled, key.values(), columns))
             .transpose()
     }
 
     /// Read many primary keys while preserving order and duplicates.
     pub fn multi_get(&self, keys: &[TableKey]) -> Result<Vec<Option<Vec<Value>>>> {
-        let requests = keys
-            .iter()
-            .map(|key| (key.inner.bucket, key.inner.encoded.as_slice()))
-            .collect::<Vec<_>>();
         self.read_backend
-            .multi_get_with_options(&requests, &self.read_options)?
-            .into_iter()
-            .zip(keys)
-            .map(|(columns, key)| {
-                columns
-                    .map(|columns| {
-                        assemble_row_from_key_values(&self.compiled, &key.inner.values, &columns)
-                    })
-                    .transpose()
+            .multi_get_rows(keys, &self.read_options, |key, columns| {
+                assemble_row_from_key_values(&self.compiled, key.values(), columns)
             })
-            .collect()
     }
 
     /// Scan all rows in one bucket.
@@ -966,29 +906,17 @@ impl TableProjection {
     /// Read one projected row.
     pub fn get(&self, key: &TableKey) -> Result<Option<Vec<Value>>> {
         self.backend
-            .get_with_options(key.inner.bucket, &key.inner.encoded, &self.read_options)?
-            .map(|columns| assemble_projected_row(&self.plan, Some(&key.inner.values), &columns))
+            .get_with_options(key.bucket(), key.encoded(), &self.read_options)?
+            .map(|columns| assemble_projected_row(&self.plan, columns, |i| key.values()[i].clone()))
             .transpose()
     }
 
     /// Read projected rows in input order, preserving duplicates and misses.
     pub fn multi_get(&self, keys: &[TableKey]) -> Result<Vec<Option<Vec<Value>>>> {
-        let requests = keys
-            .iter()
-            .map(|key| (key.inner.bucket, key.inner.encoded.as_slice()))
-            .collect::<Vec<_>>();
         self.backend
-            .multi_get_with_options(&requests, &self.read_options)?
-            .into_iter()
-            .zip(keys)
-            .map(|(columns, key)| {
-                columns
-                    .map(|columns| {
-                        assemble_projected_row(&self.plan, Some(&key.inner.values), &columns)
-                    })
-                    .transpose()
+            .multi_get_rows(keys, &self.read_options, |key, columns| {
+                assemble_projected_row(&self.plan, columns, |i| key.values()[i].clone())
             })
-            .collect()
     }
 
     /// Scan projected rows in one bucket.
@@ -1042,7 +970,7 @@ impl Iterator for ProjectedTableScan {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next().map(|row| {
             let (key, columns) = row?;
-            decode_projected_scan_row(&self.compiled, &self.plan, &key, &columns)
+            decode_projected_scan_row(&self.compiled, &self.plan, &key, columns)
         })
     }
 }
@@ -1051,13 +979,18 @@ pub(crate) fn decode_projected_scan_row(
     compiled: &CompiledTable,
     plan: &ProjectionPlan,
     key: &[u8],
-    columns: &[Option<Bytes>],
+    columns: Vec<Option<Bytes>>,
 ) -> Result<Vec<Value>> {
-    let key_values = plan
+    let mut key_values = plan
         .has_key_fields
         .then(|| KeyCodec::decode_row_validated(&compiled.key_types, key))
         .transpose()?;
-    assemble_projected_row(plan, key_values.as_deref(), columns)
+    // A validated projection names each field at most once. Move owned
+    // scan keys into the result; point lookups keep their reusable TableKey.
+    assemble_projected_row(plan, columns, |i| {
+        let values = key_values.as_mut().expect("projection decoded key fields");
+        std::mem::replace(&mut values[i], Value::Null)
+    })
 }
 
 impl Iterator for TableScan {
@@ -1066,7 +999,7 @@ impl Iterator for TableScan {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next().map(|row| {
             let (key, columns) = row?;
-            decode_table_scan_row(&self.compiled, &key, &columns)
+            decode_table_scan_row(&self.compiled, &key, columns)
         })
     }
 }
@@ -1074,7 +1007,7 @@ impl Iterator for TableScan {
 pub(crate) fn decode_table_scan_row(
     compiled: &CompiledTable,
     key: &[u8],
-    columns: &[Option<Bytes>],
+    columns: Vec<Option<Bytes>>,
 ) -> Result<Vec<Value>> {
     let mut row = vec![Value::Null; compiled.schema.fields.len()];
     KeyCodec::decode_row_into_positions_validated(
@@ -1113,36 +1046,9 @@ fn decode_table_key(compiled: &Arc<CompiledTable>, encoded: &[u8]) -> Result<Tab
     .build()
 }
 
-fn get_table_values(
-    backend: &ReadBackend,
-    compiled: &CompiledTable,
-    options: &ReadOptions,
-    key: &TableKey,
-) -> Result<Option<Vec<Value>>> {
-    backend
-        .get_with_options(key.bucket(), key.encoded(), options)?
-        .map(|columns| decode_values(compiled, &columns))
-        .transpose()
-}
-
-fn multi_get_table_values(
-    backend: &ReadBackend,
-    compiled: &CompiledTable,
-    options: &ReadOptions,
-    keys: &[TableKey],
-) -> Result<Vec<Option<Vec<Value>>>> {
-    let requests = keys
-        .iter()
+fn key_requests(keys: &[TableKey]) -> Vec<(u16, &[u8])> {
+    keys.iter()
         .map(|key| (key.bucket(), key.encoded()))
-        .collect::<Vec<_>>();
-    backend
-        .multi_get_with_options(&requests, options)?
-        .into_iter()
-        .map(|columns| {
-            columns
-                .map(|columns| decode_values(compiled, &columns))
-                .transpose()
-        })
         .collect()
 }
 
@@ -1197,25 +1103,29 @@ fn scan_table_key_prefix(
     )
 }
 
-fn decode_values(compiled: &CompiledTable, columns: &[Option<Bytes>]) -> Result<Vec<Value>> {
-    compiled
-        .value_types
-        .iter()
-        .enumerate()
-        .map(|(index, ty)| {
-            let value = columns
-                .get(index)
-                .and_then(Option::as_ref)
-                .ok_or_else(|| TableError::codec("table row is missing a value column"))?;
-            ValueCodec::decode_bytes_validated(ty, value.clone())
-        })
-        .collect()
+fn decode_values(compiled: &CompiledTable, columns: Vec<Option<Bytes>>) -> Result<Vec<Value>> {
+    let mut values = Vec::with_capacity(compiled.value_types.len());
+    let mut columns = columns.into_iter();
+    for ty in &compiled.value_types {
+        values.push(ValueCodec::decode_bytes_validated(
+            ty,
+            next_column(&mut columns)?,
+        )?);
+    }
+    Ok(values)
+}
+
+fn next_column(columns: &mut impl Iterator<Item = Option<Bytes>>) -> Result<Bytes> {
+    columns
+        .next()
+        .flatten()
+        .ok_or_else(|| TableError::codec("table row is missing a value column"))
 }
 
 fn assemble_row_from_key_values(
     compiled: &CompiledTable,
     key_values: &[Value],
-    columns: &[Option<Bytes>],
+    columns: Vec<Option<Bytes>>,
 ) -> Result<Vec<Value>> {
     debug_assert_eq!(key_values.len(), compiled.key_positions.len());
     let mut row = vec![Value::Null; compiled.schema.fields.len()];
@@ -1255,26 +1165,19 @@ fn encode_table_row(
 
 fn assemble_projected_row(
     plan: &ProjectionPlan,
-    key_values: Option<&[Value]>,
-    columns: &[Option<Bytes>],
+    columns: Vec<Option<Bytes>>,
+    mut key_at: impl FnMut(usize) -> Value,
 ) -> Result<Vec<Value>> {
     let mut row = Vec::with_capacity(plan.sources.len());
+    // The projection requests physical columns in output order, omitting keys.
+    let mut columns = columns.into_iter();
     for source in &plan.sources {
-        match source {
-            ProjectedFieldSource::Key(key_index) => {
-                row.push(key_values.expect("projection decoded key fields")[*key_index].clone());
+        row.push(match source {
+            ProjectedFieldSource::Key(index) => key_at(*index),
+            ProjectedFieldSource::Value(decoder) => {
+                decoder.decode_bytes(next_column(&mut columns)?)?
             }
-            ProjectedFieldSource::Value {
-                projected_column,
-                decoder,
-            } => {
-                let value = columns
-                    .get(*projected_column)
-                    .and_then(|value| value.as_ref())
-                    .ok_or_else(|| TableError::codec("table row is missing a value column"))?;
-                row.push(decoder.decode_bytes(value.clone())?);
-            }
-        }
+        });
     }
     Ok(row)
 }
@@ -1282,19 +1185,11 @@ fn assemble_projected_row(
 fn decode_value_columns(
     compiled: &CompiledTable,
     row: &mut [Value],
-    columns: &[Option<Bytes>],
+    columns: Vec<Option<Bytes>>,
 ) -> Result<()> {
-    for (column, (logical_type, position)) in compiled
-        .value_types
-        .iter()
-        .zip(&compiled.value_positions)
-        .enumerate()
-    {
-        let value = columns
-            .get(column)
-            .and_then(|value| value.as_ref())
-            .ok_or_else(|| TableError::codec("table row is missing a value column"))?;
-        row[*position] = ValueCodec::decode_bytes_validated(logical_type, value.clone())?;
+    let mut columns = columns.into_iter();
+    for (ty, &position) in compiled.value_types.iter().zip(&compiled.value_positions) {
+        row[position] = ValueCodec::decode_bytes_validated(ty, next_column(&mut columns)?)?;
     }
     Ok(())
 }
@@ -1305,22 +1200,14 @@ fn build_projection<S: AsRef<str>>(
     compiled: Arc<CompiledTable>,
     field_names: &[S],
 ) -> Result<TableProjection> {
-    let (plan, read_options, scan_options) =
-        build_projection_parts(name, Arc::clone(&compiled), field_names)?;
-    Ok(TableProjection {
-        backend,
-        compiled,
-        plan,
-        read_options,
-        scan_options,
-    })
+    let schema = projection_schema(&compiled, field_names)?;
+    build_schema_projection(backend, name, compiled, &schema)
 }
 
-fn build_projection_parts<S: AsRef<str>>(
-    name: &str,
-    compiled: Arc<CompiledTable>,
+fn projection_schema<S: AsRef<str>>(
+    compiled: &CompiledTable,
     field_names: &[S],
-) -> Result<(Arc<ProjectionPlan>, ReadOptions, ScanOptions)> {
+) -> Result<TableReadSchema> {
     let fields = field_names
         .iter()
         .map(|name| {
@@ -1338,7 +1225,7 @@ fn build_projection_parts<S: AsRef<str>>(
                 })
         })
         .collect::<Result<Vec<_>>>()?;
-    build_schema_projection_parts(name, compiled, &TableReadSchema::new(fields)?)
+    Ok(TableReadSchema { fields })
 }
 
 fn build_schema_projection(
@@ -1347,8 +1234,13 @@ fn build_schema_projection(
     compiled: Arc<CompiledTable>,
     read_schema: &TableReadSchema,
 ) -> Result<TableProjection> {
-    let (plan, read_options, scan_options) =
-        build_schema_projection_parts(name, Arc::clone(&compiled), read_schema)?;
+    let (plan, columns) = compile_projection(&compiled, read_schema)?;
+    let read_options = ReadOptions::for_columns_in_family(name, columns.clone())
+        .bound_to_column_family_schema(
+            compiled.column_family_options.clone(),
+            compiled.physical_columns,
+        );
+    let scan_options = compiled.projected_scan_options(name, columns);
     Ok(TableProjection {
         backend,
         compiled,
@@ -1358,11 +1250,22 @@ fn build_schema_projection(
     })
 }
 
-pub(crate) fn build_schema_projection_parts(
-    name: &str,
-    compiled: Arc<CompiledTable>,
+impl CompiledTable {
+    pub(crate) fn projected_scan_options(&self, name: &str, columns: Vec<usize>) -> ScanOptions {
+        ScanOptions::for_columns(columns)
+            .with_column_family(name)
+            .bound_to_column_family_schema(
+                self.column_family_options.clone(),
+                self.physical_columns,
+            )
+    }
+}
+
+// Scan splits only need the physical projection, not a second set of point-read options.
+pub(crate) fn compile_projection(
+    compiled: &CompiledTable,
     read_schema: &TableReadSchema,
-) -> Result<(Arc<ProjectionPlan>, ReadOptions, ScanOptions)> {
+) -> Result<(Arc<ProjectionPlan>, Vec<usize>)> {
     read_schema.validate()?;
     let mut sources = Vec::with_capacity(read_schema.fields.len());
     let mut physical_columns = Vec::new();
@@ -1396,12 +1299,8 @@ pub(crate) fn build_schema_projection_parts(
                 .iter()
                 .position(|position| *position == schema_position)
                 .expect("compiled table maps every non-key field");
-            let projected_column = physical_columns.len();
             physical_columns.push(physical_column);
-            sources.push(ProjectedFieldSource::Value {
-                projected_column,
-                decoder,
-            });
+            sources.push(ProjectedFieldSource::Value(decoder));
         }
     }
     if physical_columns.is_empty() {
@@ -1413,17 +1312,7 @@ pub(crate) fn build_schema_projection_parts(
             has_key_fields,
             read_schema: read_schema.clone(),
         }),
-        ReadOptions::for_columns_in_family(name.to_string(), physical_columns.clone())
-            .bound_to_column_family_schema(
-                compiled.column_family_options.clone(),
-                compiled.physical_columns,
-            ),
-        ScanOptions::for_columns(physical_columns)
-            .with_column_family(name.to_string())
-            .bound_to_column_family_schema(
-                compiled.column_family_options.clone(),
-                compiled.physical_columns,
-            ),
+        physical_columns,
     ))
 }
 
@@ -1433,8 +1322,9 @@ pub(crate) fn build_scan_options_for_fields<S: AsRef<str>>(
     compiled: Arc<CompiledTable>,
     field_names: &[S],
 ) -> Result<ScanOptions> {
-    let (_, _, scan_options) = build_projection_parts(name, compiled, field_names)?;
-    Ok(scan_options)
+    let schema = projection_schema(&compiled, field_names)?;
+    let (_, columns) = compile_projection(&compiled, &schema)?;
+    Ok(compiled.projected_scan_options(name, columns))
 }
 
 pub(crate) fn compile_table(

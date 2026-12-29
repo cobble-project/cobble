@@ -2,8 +2,8 @@ use crate::metadata::TableMetadata;
 #[cfg(feature = "ffi")]
 use crate::table::build_scan_options_for_fields;
 use crate::table::{
-    CompiledTable, ProjectionPlan, build_schema_projection_parts, compile_table,
-    decode_projected_scan_row, decode_table_scan_row, validate_name,
+    CompiledTable, ProjectionPlan, compile_table, decode_projected_scan_row, decode_table_scan_row,
+    validate_name,
 };
 use crate::transform::TableSchemaTransformFactories;
 use crate::{Result, TableError, TableReadSchema, TableSchema, Value};
@@ -35,8 +35,8 @@ fn compile_projection(
     selection
         .map(|schema| {
             let compiled = compile_table(metadata.clone(), total_buckets)?;
-            let (plan, _, options) =
-                build_schema_projection_parts(name, Arc::clone(&compiled), schema)?;
+            let (plan, columns) = crate::table::compile_projection(&compiled, schema)?;
+            let options = compiled.projected_scan_options(name, columns);
             Ok(Arc::new(CompiledScanProjection {
                 compiled,
                 plan,
@@ -275,14 +275,15 @@ impl TableScanSplit {
             Some(projection) => Arc::clone(&projection.compiled),
             None => compile_table(self.metadata.clone(), self.total_buckets)?,
         };
-        let scanner = self.create_raw_scanner_with_transforms(
-            runtime,
-            transforms,
-            projection
-                .as_ref()
-                .map(|projection| projection.options.clone())
-                .unwrap_or_else(|| ScanOptions::default().with_column_family(self.name.clone())),
-        )?;
+        let default_options;
+        let options = match &projection {
+            Some(projection) => &projection.options,
+            None => {
+                default_options = ScanOptions::default().with_column_family(&self.name);
+                &default_options
+            }
+        };
+        let scanner = self.create_raw_scanner_with_transforms(runtime, transforms, options)?;
         Ok(TableScanSplitScanner {
             inner: scanner,
             compiled,
@@ -295,7 +296,7 @@ impl TableScanSplit {
         &self,
         runtime: Config,
         transforms: &TableSchemaTransformFactories,
-        scan_options: ScanOptions,
+        scan_options: &ScanOptions,
     ) -> Result<ScanSplitScanner> {
         self.validate()?;
         let credential_source = self.auth_source.as_ref().unwrap_or(&runtime);
@@ -314,7 +315,7 @@ impl TableScanSplit {
         )?;
         let scanner = self
             .split
-            .create_scanner_with_builder(builder, &scan_options)?;
+            .create_scanner_with_builder(builder, scan_options)?;
         Ok(scanner)
     }
 
@@ -359,7 +360,7 @@ impl TableScanSplit {
         self.create_raw_scanner_with_transforms(
             runtime,
             &TableSchemaTransformFactories::default(),
-            options,
+            &options,
         )
     }
 
@@ -469,9 +470,9 @@ impl Iterator for TableScanSplitScanner {
             let (_, key, columns) = row?;
             match &self.projection {
                 Some(projection) => {
-                    decode_projected_scan_row(&self.compiled, projection, &key, &columns)
+                    decode_projected_scan_row(&self.compiled, projection, &key, columns)
                 }
-                None => decode_table_scan_row(&self.compiled, &key, &columns),
+                None => decode_table_scan_row(&self.compiled, &key, columns),
             }
         })
     }
